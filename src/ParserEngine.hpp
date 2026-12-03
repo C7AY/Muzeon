@@ -1,0 +1,72 @@
+#pragma once
+#include "Types.hpp"
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace muzeon {
+
+using TrackBatchCallback = std::function<void(std::vector<TrackMetadata>&&, const std::string&, bool)>;
+using CancelCheckFn = std::function<bool()>;
+
+class ParserEngine {
+public:
+    static void searchTracksStreaming(
+        const std::string& query,
+        SearchMode mode,
+        const std::string& formatFilter,
+        const std::vector<std::string>& customRules,
+        const CancelCheckFn& isCancelled,
+        const TrackBatchCallback& onBatch,
+        bool english = false
+    );
+
+    static std::vector<TrackMetadata> searchTracks(
+        const std::string& query,
+        SearchMode mode,
+        const std::string& formatFilter,
+        const std::vector<std::string>& customRules,
+        std::string& outStatusInfo,
+        bool english = false
+    );
+
+    static std::vector<AlbumMetadata> searchAlbums(
+        const std::string& query,
+        SearchMode mode,
+        const std::vector<std::string>& customRules,
+        std::string& outStatusInfo,
+        bool english = false
+    );
+
+    static std::vector<LyricsCandidate> identifyByLyrics(
+        const std::string& lyricsSnippet,
+        std::string& outError,
+        bool english = false
+    );
+
+    static std::vector<TrackMetadata> parseMuzritmHtml(
+        const std::string& html,
+        const std::vector<std::string>& customRules
+    );
+
+    static std::vector<TrackMetadata> parseZaycevPageTracks(
+        const std::string& pageUrl,
+        const std::string& html,
+        const std::string& cookie,
+        const std::vector<std::string>& customRules
+    );
+
+    static std::vector<TrackMetadata> resolveSoundCloudPageTracks(
+        const std::string& pageUrl,
+        const std::vector<std::string>& customRules,
+        std::string& outPageTitle,
+        std::string& outError
+    );
+
+    static std::string refreshSoundCloudStreamUrl(
+        const std::string& trackPageUrl,
+        bool allowPreview = false
+    );
+};
+
+} // namespace muzeon

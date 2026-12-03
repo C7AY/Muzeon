@@ -1,0 +1,3 @@
+#include "resource.h"
+
+IDI_MUZEON_ICON ICON "../assets/muzeon.ico"

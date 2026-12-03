@@ -1,0 +1,22 @@
+{
+  "name": "muzeon",
+  "version-string": "1.0.0",
+  "builtin-baseline": "ed403b337098c6dab8fbdf4dfdba9ec89612eb27",
+  "dependencies": [
+    {
+      "name": "imgui",
+      "features": ["win32-binding", "dx11-binding"]
+    },
+    "nlohmann-json",
+    "taglib",
+    "miniaudio",
+    "stb",
+    "miniz"
+  ],
+  "features": {
+    "webview2": {
+      "description": "Enable Microsoft Edge WebView2 Chromium embedded browser",
+      "dependencies": ["webview2"]
+    }
+  }
+}
