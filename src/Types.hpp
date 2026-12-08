@@ -58,6 +58,8 @@ struct TrackMetadata {
     std::string httpCookie;
     bool isDownloaded = false;
     bool selected = true;
+    int chartRank = 0;        // 1..200 for Wave chart entries
+    int waveResolveState = 0; // 0=pending, 1=resolving, 2=resolved, -1=not found
 };
 
 struct AlbumMetadata {

@@ -2429,6 +2429,561 @@ SourceResult searchZaycevNet(const std::string& query, const std::vector<std::st
     return sr;
 }
 
+// 16. Wave (Shazam Top 200 Chart + Full-Track Matching)
+std::string cleanWaveTrackTitleForSearch(const std::string& rawTitle) {
+    static const std::regex featParenRe(
+        R"(\s*[\[(][^\]\)]*(?:feat\.?|ft\.?|with\b|single version|radio edit|album version|explicit|clean|remaster|from\b|bonus track)[^\]\)]*[\])])",
+        std::regex_constants::icase
+    );
+    static const std::regex featTailRe(
+        R"(\s+(?:feat\.?|ft\.?)\s+.*$)",
+        std::regex_constants::icase
+    );
+    std::string out = std::regex_replace(rawTitle, featParenRe, "");
+    out = std::regex_replace(out, featTailRe, "");
+    out = trimCopy(collapseAsciiSpaces(out));
+    return out.empty() ? trimCopy(rawTitle) : out;
+}
+
+std::string extractPrimaryArtistForSearch(const std::string& rawArtist) {
+    std::string s = trimCopy(rawArtist);
+    for (const char* sep : { ",", " & ", " feat.", " feat ", " ft.", " ft ", " x ", " X ", " / " }) {
+        const size_t pos = findAsciiNoCase(s, sep, 0);
+        if (pos != std::string::npos && pos >= 2) {
+            s = trimCopy(s.substr(0, pos));
+        }
+    }
+    return s.empty() ? trimCopy(rawArtist) : s;
+}
+
+void splitArtistTitleFromChartLine(const std::string& line, std::string& outArtist, std::string& outTitle) {
+    const std::string clean = cleanScrapedText(line);
+    size_t sep = clean.find(" - ");
+    size_t sepLen = 3;
+    if (sep == std::string::npos) {
+        sep = clean.find(" \xE2\x80\x94 "); // UTF-8 em dash " — "
+        sepLen = 5;
+    }
+    if (sep == std::string::npos) {
+        sep = clean.find(" \xE2\x80\x93 "); // UTF-8 en dash " – "
+        sepLen = 5;
+    }
+    if (sep != std::string::npos && sep > 0 && sep + sepLen < clean.size()) {
+        outArtist = trimCopy(clean.substr(0, sep));
+        outTitle = trimCopy(clean.substr(sep + sepLen));
+    } else {
+        outArtist = "Various Artists";
+        outTitle = clean;
+    }
+}
+
+TrackMetadata makeWaveTrackEntry(
+    int rank,
+    const std::string& region,
+    const std::string& artist,
+    const std::string& title,
+    const std::string& chartLabel,
+    const std::string& shazamRefUrl,
+    const std::string& artworkUrl,
+    int approxDurationSec,
+    const std::vector<std::string>& customRules
+) {
+    TrackMetadata t;
+    t.chartRank = rank;
+    t.id = "wave-" + region + "-" + std::to_string(rank) + "-" +
+           std::to_string(std::hash<std::string>{}(artist + "|" + title));
+    t.source = "wave";
+    t.sourceLabel = chartLabel;
+    t.sourceUrl = shazamRefUrl;
+    t.artist = artist.empty() ? "Unknown Artist" : artist;
+    t.title = title.empty() ? "Unknown Track" : title;
+    t.album = chartLabel;
+    t.year = "—";
+    t.durationSec = approxDurationSec;
+    t.format = "MP3";
+    t.bitrate = "Full · MP3";
+    t.isFullTrack = true;
+    t.artworkUrl = artworkUrl;
+    t.waveResolveState = 0;
+
+    t.rawFilename = t.artist + " - " + t.title + ".mp3";
+    const auto san = Sanitizer::cleanFilename(t.rawFilename, customRules);
+    t.cleanFilename = san.cleaned;
+    t.removedAds = san.removedFragments;
+    return t;
+}
+
+std::vector<TrackMetadata> parseKworbChartHtml(
+    const std::string& html,
+    const std::string& region,
+    const std::string& chartLabel,
+    const std::string& shazamRefUrl,
+    const std::vector<std::string>& customRules
+) {
+    std::vector<TrackMetadata> tracks;
+    if (html.empty()) return tracks;
+
+    static const std::regex rowRe(
+        R"re(<tr[^>]*>\s*<td[^>]*>\s*(\d{1,3})\s*</td>[\s\S]*?<td[^>]*class\s*=\s*["'][^"']*mp text[^"']*["'][^>]*>\s*<div>([\s\S]*?)</div>\s*</td>)re",
+        std::regex_constants::icase
+    );
+    auto it = std::sregex_iterator(html.begin(), html.end(), rowRe);
+    auto end = std::sregex_iterator();
+    for (; it != end; ++it) {
+        const auto& m = *it;
+        int rank = 0;
+        try {
+            rank = std::stoi(m[1].str());
+        } catch (...) {
+            continue;
+        }
+        const std::string text = decodeHtmlEntities(stripHtmlTags(m[2].str()));
+        if (text.empty()) continue;
+
+        std::string artist;
+        std::string title;
+        splitArtistTitleFromChartLine(text, artist, title);
+        if (title.empty()) continue;
+
+        tracks.push_back(makeWaveTrackEntry(
+            rank,
+            region,
+            artist,
+            title,
+            chartLabel,
+            shazamRefUrl,
+            "",
+            0,
+            customRules
+        ));
+        if (tracks.size() >= 200) break;
+    }
+    return tracks;
+}
+
+std::vector<TrackMetadata> parseDirectShazamChartHtml(
+    const std::string& html,
+    const std::string& region,
+    const std::string& chartLabel,
+    const std::string& shazamRefUrl,
+    const std::vector<std::string>& customRules
+) {
+    std::vector<TrackMetadata> tracks;
+    if (html.empty()) return tracks;
+
+    const auto blocks = extractScriptBlocksByMarker(html, "__next_data__");
+    for (const auto& block : blocks) {
+        if (block.empty()) continue;
+        try {
+            const auto j = json::parse(block);
+            std::unordered_set<std::string> seen;
+            int nextRank = 1;
+            std::function<void(const json&)> walk = [&](const json& node) {
+                if (tracks.size() >= 200) return;
+                if (node.is_array()) {
+                    for (const auto& el : node) {
+                        walk(el);
+                        if (tracks.size() >= 200) break;
+                    }
+                    return;
+                }
+                if (!node.is_object()) return;
+
+                std::string title;
+                std::string artist;
+                if (node.contains("attributes") && node["attributes"].is_object()) {
+                    const auto& attr = node["attributes"];
+                    title = cleanScrapedText(jsonStr(attr, "name"));
+                    artist = cleanScrapedText(jsonStr(attr, "artistName"));
+                }
+                if (title.empty()) {
+                    title = cleanScrapedText(jsonStr(node, "title"));
+                    if (artist.empty()) artist = cleanScrapedText(jsonStr(node, "subtitle"));
+                    if (artist.empty()) artist = cleanScrapedText(jsonStr(node, "artistName"));
+                }
+                if (!title.empty() && !artist.empty() &&
+                    (node.contains("share") || node.contains("hub") || node.contains("url") || node.contains("attributes"))) {
+                    const std::string key = foldForMatch(artist + "|" + title);
+                    if (seen.insert(key).second) {
+                        tracks.push_back(makeWaveTrackEntry(
+                            nextRank++,
+                            region,
+                            artist,
+                            title,
+                            chartLabel,
+                            shazamRefUrl,
+                            "",
+                            0,
+                            customRules
+                        ));
+                    }
+                }
+                for (auto kv = node.begin(); kv != node.end(); ++kv) {
+                    if (kv.value().is_object() || kv.value().is_array()) {
+                        walk(kv.value());
+                        if (tracks.size() >= 200) break;
+                    }
+                }
+            };
+            walk(j);
+            if (!tracks.empty()) return tracks;
+        } catch (...) {
+        }
+    }
+    return tracks;
+}
+
+std::vector<TrackMetadata> parseAppleMarketingFeed(
+    const std::string& body,
+    const std::string& region,
+    const std::string& chartLabel,
+    const std::string& shazamRefUrl,
+    const std::vector<std::string>& customRules
+) {
+    std::vector<TrackMetadata> tracks;
+    if (body.empty()) return tracks;
+    try {
+        const auto j = json::parse(body);
+        if (!j.is_object() || !j.contains("feed") || !j["feed"].contains("results")) return tracks;
+        const auto& arr = j["feed"]["results"];
+        if (!arr.is_array()) return tracks;
+        int rank = 1;
+        for (const auto& item : arr) {
+            if (!item.is_object()) continue;
+            const std::string title = cleanScrapedText(jsonStr(item, "name"));
+            const std::string artist = cleanScrapedText(jsonStr(item, "artistName"));
+            const std::string art = jsonStr(item, "artworkUrl100");
+            if (title.empty()) continue;
+            tracks.push_back(makeWaveTrackEntry(
+                rank++,
+                region,
+                artist,
+                title,
+                chartLabel,
+                shazamRefUrl,
+                art,
+                0,
+                customRules
+            ));
+            if (tracks.size() >= 200) break;
+        }
+    } catch (...) {
+    }
+    return tracks;
+}
+
+std::vector<TrackMetadata> parseDeezerChartFeed(
+    const std::string& body,
+    const std::string& region,
+    const std::string& chartLabel,
+    const std::string& shazamRefUrl,
+    const std::vector<std::string>& customRules
+) {
+    std::vector<TrackMetadata> tracks;
+    if (body.empty()) return tracks;
+    try {
+        const auto j = json::parse(body);
+        if (!j.is_object() || !j.contains("data") || !j["data"].is_array()) return tracks;
+        int rank = 1;
+        for (const auto& item : j["data"]) {
+            if (!item.is_object()) continue;
+            const std::string title = cleanScrapedText(jsonStr(item, "title"));
+            std::string artist;
+            if (item.contains("artist") && item["artist"].is_object()) {
+                artist = cleanScrapedText(jsonStr(item["artist"], "name"));
+            }
+            std::string art;
+            if (item.contains("album") && item["album"].is_object()) {
+                art = jsonStr(item["album"], "cover_medium");
+            }
+            const int dur = jsonInt(item, "duration", 0);
+            if (title.empty()) continue;
+            tracks.push_back(makeWaveTrackEntry(
+                rank++,
+                region,
+                artist,
+                title,
+                chartLabel,
+                shazamRefUrl,
+                art,
+                dur,
+                customRules
+            ));
+            if (tracks.size() >= 200) break;
+        }
+    } catch (...) {
+    }
+    return tracks;
+}
+
+std::vector<TrackMetadata> fetchWaveChartImpl(
+    const std::string& regionIn,
+    const std::vector<std::string>& customRules,
+    std::string& outStatusInfo,
+    bool english
+) {
+    const std::string region = (regionIn == "ru" || regionIn == "us") ? regionIn : "world";
+    const std::string shazamSlug = (region == "ru") ? "russia" : ((region == "us") ? "united-states" : "world");
+    const std::string shazamRefUrl = "https://www.shazam.com/ru-ru/charts/top-200/" + shazamSlug;
+    const std::string regionNameRu = (region == "ru") ? "Россия" : ((region == "us") ? "США" : "Мир");
+    const std::string regionNameEn = (region == "ru") ? "Russia" : ((region == "us") ? "USA" : "World");
+    const std::string chartLabel = "Shazam Top 200";
+
+    std::vector<TrackMetadata> tracks;
+
+    // 1. Primary reliable Shazam Top 200 chart mirror (exact 1..200 Shazam chart ranking)
+    const std::string kworbUrl = (region == "ru")
+        ? "https://kworb.net/charts/shazam/ru.html"
+        : ((region == "us") ? "https://kworb.net/charts/shazam/us.html" : "https://kworb.net/charts/shazam/ww.html");
+    const HttpResponse kwRes = HttpClient::get(kworbUrl, 9000, "https://kworb.net/charts/");
+    if (kwRes.ok()) {
+        tracks = parseKworbChartHtml(kwRes.text(), region, chartLabel, shazamRefUrl, customRules);
+    }
+
+    // 2. Fallback: direct Shazam chart page (on residential environments where Fastly allows it)
+    if (tracks.empty()) {
+        const HttpResponse shRes = HttpClient::get(shazamRefUrl, 9000, "https://www.shazam.com/");
+        if (shRes.ok()) {
+            tracks = parseDirectShazamChartHtml(shRes.text(), region, chartLabel, shazamRefUrl, customRules);
+        }
+    }
+
+    // 3. Fallback: Apple Music Most Played / Kworb Apple Worldwide Top 200 / Deezer World Top 100
+    if (tracks.empty()) {
+        const std::string appleFeedUrl = (region == "ru")
+            ? "https://rss.marketingtools.apple.com/api/v2/ru/music/most-played/50/songs.json"
+            : "https://rss.marketingtools.apple.com/api/v2/us/music/most-played/50/songs.json";
+        const HttpResponse apRes = HttpClient::get(appleFeedUrl, 7000, "https://www.apple.com/");
+        if (apRes.ok()) {
+            tracks = parseAppleMarketingFeed(apRes.text(), region, "Apple Chart", shazamRefUrl, customRules);
+        }
+    }
+    if (tracks.empty() && region == "world") {
+        const HttpResponse apWwRes = HttpClient::get("https://kworb.net/apple_songs/", 8000, "https://kworb.net/");
+        if (apWwRes.ok()) {
+            tracks = parseKworbChartHtml(apWwRes.text(), region, "Apple Top 200", shazamRefUrl, customRules);
+        }
+    }
+    if (tracks.empty()) {
+        const HttpResponse dzRes = HttpClient::get("https://api.deezer.com/chart/0/tracks?limit=100", 8000, "https://www.deezer.com/");
+        if (dzRes.ok()) {
+            tracks = parseDeezerChartFeed(dzRes.text(), region, "Top Chart", shazamRefUrl, customRules);
+        }
+    }
+
+    if (tracks.empty()) {
+        outStatusInfo = english
+            ? "Failed to load Wave chart"
+            : "Не удалось загрузить чарт Волны";
+    } else {
+        outStatusInfo = english
+            ? ("Wave (" + regionNameEn + "): " + std::to_string(tracks.size()) + " tracks")
+            : ("Волна (" + regionNameRu + "): треков " + std::to_string(tracks.size()));
+    }
+    return tracks;
+}
+
+bool isBadRemixOrCoverVariant(const std::string& origFold, const std::string& candFold) {
+    static const char* modifiers[] = {
+        "slowed", "reverb", "nightcore", "sped up", "8d audio", "karaoke",
+        "instrumental", "minus", "минус", "караоке", "кавер", "cover",
+        "tribute", "ringtone", "рингтон", "remix", "ремикс"
+    };
+    for (const char* mod : modifiers) {
+        if (candFold.find(mod) != std::string::npos && origFold.find(mod) == std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool resolveFullVersionImpl(
+    TrackMetadata& track,
+    const std::vector<std::string>& customRules,
+    const CancelCheckFn& isCancelled
+) {
+    auto cancelled = [&]() -> bool {
+        return isCancelled && isCancelled();
+    };
+    if (cancelled()) return false;
+
+    const std::string cleanTitle = cleanWaveTrackTitleForSearch(track.title);
+    const std::string primaryArtist = extractPrimaryArtistForSearch(track.artist);
+    std::string searchQuery = trimCopy(primaryArtist + " " + cleanTitle);
+    if (searchQuery.empty()) return false;
+
+    const auto titleTokens = tokenizeQuery(cleanTitle);
+    const auto artistTokens = tokenizeQuery(primaryArtist);
+    const std::string origFold = foldForMatch(track.artist + " " + track.title);
+    const std::string cleanTitleFold = collapseAsciiSpaces(foldForMatch(cleanTitle));
+    const std::string primaryArtistFold = collapseAsciiSpaces(foldForMatch(primaryArtist));
+
+    using SourceFetcherFn = SourceResult(*)(const std::string&, const std::vector<std::string>&);
+    const std::vector<SourceFetcherFn> fetchers = {
+        searchHitmotop,
+        searchNmuz,
+        searchZaycevNet,
+        searchMuzmo,
+        searchMuzritm,
+        searchPesniCc,
+        searchMuzofond,
+        searchRuspublic,
+        searchSoundCloudFull,
+        searchAudiusTracks
+    };
+
+    struct ScoredCandidate {
+        TrackMetadata track;
+        std::string sourceLabel;
+        bool requiresProbe = true;
+        int score = 0;
+    };
+
+    std::mutex candMutex;
+    std::vector<ScoredCandidate> scored;
+
+    auto collectFromQuery = [&](const std::string& q, const std::vector<SourceFetcherFn>& fns) {
+        std::vector<std::future<void>> workers;
+        workers.reserve(fns.size());
+        for (SourceFetcherFn fn : fns) {
+            workers.push_back(std::async(std::launch::async, [&, fn]() {
+                if (cancelled()) return;
+                SourceResult sr = fn(q, customRules);
+                if (cancelled() || sr.tracks.empty()) return;
+
+                std::vector<ScoredCandidate> local;
+                for (auto& c : sr.tracks) {
+                    if (!isValidStreamUrlSyntax(c.streamUrl)) continue;
+                    // Reject short previews/teasers (< 55 seconds)
+                    if (c.durationSec > 0 && c.durationSec < 55) continue;
+
+                    const std::string candTitleFold = collapseAsciiSpaces(foldForMatch(c.title));
+                    const std::string candArtistFold = collapseAsciiSpaces(foldForMatch(c.artist));
+                    const std::string candHaystack = foldForMatch(c.artist + " " + c.title + " " + c.rawFilename);
+
+                    size_t titleHits = 0;
+                    for (const auto& tok : titleTokens) {
+                        if (candHaystack.find(tok) != std::string::npos) ++titleHits;
+                    }
+                    if (!titleTokens.empty() && titleHits * 10 < titleTokens.size() * 6) {
+                        continue;
+                    }
+
+                    size_t artistHits = 0;
+                    for (const auto& tok : artistTokens) {
+                        if (candHaystack.find(tok) != std::string::npos) ++artistHits;
+                    }
+                    if (!artistTokens.empty() && artistHits == 0) {
+                        continue;
+                    }
+
+                    int sc = static_cast<int>(titleHits * 25 + artistHits * 20);
+                    if (!cleanTitleFold.empty() && candTitleFold.find(cleanTitleFold) != std::string::npos) sc += 40;
+                    if (!primaryArtistFold.empty() && candArtistFold.find(primaryArtistFold) != std::string::npos) sc += 30;
+                    if (c.format == "MP3") sc += 22;
+                    else if (c.format == "M4A" || c.format == "FLAC") sc += 10;
+
+                    if (c.durationSec >= 90 && c.durationSec <= 480) sc += 25;
+                    else if (c.durationSec >= 55) sc += 10;
+
+                    if (isBadRemixOrCoverVariant(origFold, candHaystack)) {
+                        sc -= 60;
+                    } else {
+                        sc += 15;
+                    }
+
+                    if (c.source == "hitmotop" || c.source == "nmuz" || c.source == "zaycev" || c.source == "muzmo") {
+                        sc += 8;
+                    }
+
+                    ScoredCandidate item;
+                    item.track = std::move(c);
+                    item.sourceLabel = sr.label;
+                    item.requiresProbe = sr.requiresUrlProbe;
+                    item.score = sc;
+                    local.push_back(std::move(item));
+                }
+
+                if (!local.empty()) {
+                    std::lock_guard<std::mutex> lock(candMutex);
+                    scored.insert(scored.end(), std::make_move_iterator(local.begin()), std::make_move_iterator(local.end()));
+                }
+            }));
+        }
+        for (auto& w : workers) w.get();
+    };
+
+    collectFromQuery(searchQuery, fetchers);
+
+    // Secondary query pass if no good candidate came back (e.g. punctuation or collaborator string mismatch)
+    if (scored.empty() && !cancelled()) {
+        std::string altQuery = trimCopy(track.artist + " " + track.title);
+        if (altQuery != searchQuery) {
+            collectFromQuery(altQuery, { searchHitmotop, searchNmuz, searchZaycevNet, searchMuzmo, searchSoundCloudFull });
+        }
+    }
+
+    if (scored.empty() || cancelled()) {
+        track.waveResolveState = -1;
+        return false;
+    }
+
+    std::sort(scored.begin(), scored.end(), [](const ScoredCandidate& a, const ScoredCandidate& b) {
+        return a.score > b.score;
+    });
+
+    std::unordered_set<std::string> checkedUrls;
+    size_t probesDone = 0;
+    for (const auto& cand : scored) {
+        if (cancelled()) return false;
+        if (!checkedUrls.insert(cand.track.streamUrl).second) continue;
+
+        bool valid = !cand.requiresProbe;
+        if (cand.requiresProbe) {
+            if (probesDone >= 8) break;
+            ++probesDone;
+            valid = HttpClient::checkAudioUrlValid(
+                cand.track.streamUrl,
+                4200,
+                cand.track.sourceUrl,
+                cand.track.httpCookie
+            );
+        }
+
+        if (valid) {
+            track.streamUrl = cand.track.streamUrl;
+            track.httpCookie = cand.track.httpCookie;
+            if (!cand.track.sourceUrl.empty()) {
+                track.sourceUrl = cand.track.sourceUrl;
+            }
+            if (cand.track.durationSec > 0) {
+                track.durationSec = cand.track.durationSec;
+            }
+            track.format = cand.track.format.empty() ? "MP3" : cand.track.format;
+            track.bitrate = cand.track.bitrate.empty() ? ("Full · " + track.format) : cand.track.bitrate;
+            if (!cand.track.artworkUrl.empty()) {
+                track.artworkUrl = cand.track.artworkUrl;
+            }
+            track.isFullTrack = true;
+            track.sourceLabel = "Shazam · " + (cand.sourceLabel.empty() ? cand.track.sourceLabel : cand.sourceLabel);
+
+            std::string extLower = track.format;
+            std::transform(extLower.begin(), extLower.end(), extLower.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            track.rawFilename = track.artist + " - " + track.title + "." + extLower;
+            const auto san = Sanitizer::cleanFilename(track.rawFilename, customRules);
+            track.cleanFilename = san.cleaned;
+            track.removedAds = san.removedFragments;
+            track.waveResolveState = 2;
+            return true;
+        }
+    }
+
+    track.waveResolveState = -1;
+    return false;
+}
+
 } // namespace
 
 void ParserEngine::searchTracksStreaming(
@@ -3440,6 +3995,23 @@ std::string ParserEngine::refreshSoundCloudStreamUrl(
     } catch (...) {
     }
     return "";
+}
+
+std::vector<TrackMetadata> ParserEngine::fetchWaveChart(
+    const std::string& region,
+    const std::vector<std::string>& customRules,
+    std::string& outStatusInfo,
+    bool english
+) {
+    return fetchWaveChartImpl(region, customRules, outStatusInfo, english);
+}
+
+bool ParserEngine::resolveFullVersionForTrack(
+    TrackMetadata& track,
+    const std::vector<std::string>& customRules,
+    const CancelCheckFn& isCancelled
+) {
+    return resolveFullVersionImpl(track, customRules, isCancelled);
 }
 
 } // namespace muzeon

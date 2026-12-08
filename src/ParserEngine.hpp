@@ -67,6 +67,19 @@ public:
         const std::string& trackPageUrl,
         bool allowPreview = false
     );
+
+    static std::vector<TrackMetadata> fetchWaveChart(
+        const std::string& region,
+        const std::vector<std::string>& customRules,
+        std::string& outStatusInfo,
+        bool english = false
+    );
+
+    static bool resolveFullVersionForTrack(
+        TrackMetadata& track,
+        const std::vector<std::string>& customRules,
+        const CancelCheckFn& isCancelled = nullptr
+    );
 };
 
 } // namespace muzeon

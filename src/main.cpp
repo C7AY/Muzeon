@@ -681,7 +681,7 @@ struct FolderConvertEntry {
 };
 
 struct AppState {
-    int activeTab = 0; // 0=Search, 1=Favorites, 2=Lyrics, 3=Sanitizer, 4=URL Parser, 5=Converter
+    int activeTab = 0; // 0=Search, 1=Favorites, 2=Wave, 3=Lyrics, 4=Sanitizer, 5=URL Parser, 6=Converter
     int themeMode = 0; // 0=System, 1=Dark, 2=Light
     int langMode = 0;  // 0=System, 1=Russian, 2=English
     bool isDarkTheme = true;
@@ -724,10 +724,16 @@ struct AppState {
     std::vector<muzeon::TrackMetadata> tracks;
     std::vector<muzeon::AlbumMetadata> albums;
     std::vector<muzeon::TrackMetadata> favorites;
+    std::vector<muzeon::TrackMetadata> waveTracks;
     std::vector<muzeon::TrackMetadata> detectedBrowserTracks;
     std::vector<muzeon::LyricsCandidate> lyricsCandidates;
     std::vector<FolderSanitizeEntry> sanFiles;
     std::string sanOutputDirUtf8;
+
+    int waveRegionIdx = 0; // 0=World, 1=Russia, 2=USA
+    std::atomic<bool> isWaveBusy{ false };
+    std::atomic<bool> isWaveBatchResolving{ false };
+    std::atomic<uint64_t> waveGenSeq{ 0 };
 
     muzeon::TrackMetadata currentTrack;
     bool hasCurrentTrack = false;
@@ -752,6 +758,8 @@ struct AppState {
     std::vector<uint8_t> pendingCoverBytes;
     std::string pendingCoverUrl;
     bool hasPendingCover = false;
+    muzeon::TrackMetadata pendingWavePlayTrack;
+    bool hasPendingWavePlay = false;
     bool isSeeking = false;
     float seekPreviewSec = 0.0f;
 
@@ -1299,6 +1307,27 @@ void DrawHeartIcon(ImDrawList* dl, ImVec2 c, float r, bool filled, ImU32 color) 
             dl->AddTriangleFilled(rightHub, rightCrack[i], rightCrack[i + 1], color);
         }
     }
+}
+
+void DrawGearIcon(ImDrawList* dl, ImVec2 c, float outerR, ImU32 color, ImU32 holeColor) {
+    constexpr float kPi = 3.14159265f;
+    constexpr int kTeeth = 8;
+    const float innerR = outerR * 0.68f;
+    const float bodyR = outerR * 0.72f;
+    const float holeR = outerR * 0.29f;
+    const float halfBaseAngle = 0.21f;
+    const float halfTipAngle = 0.13f;
+
+    for (int i = 0; i < kTeeth; ++i) {
+        const float a = (2.0f * kPi * static_cast<float>(i)) / static_cast<float>(kTeeth);
+        const ImVec2 p0(c.x + std::cos(a - halfBaseAngle) * innerR, c.y + std::sin(a - halfBaseAngle) * innerR);
+        const ImVec2 p1(c.x + std::cos(a - halfTipAngle) * outerR, c.y + std::sin(a - halfTipAngle) * outerR);
+        const ImVec2 p2(c.x + std::cos(a + halfTipAngle) * outerR, c.y + std::sin(a + halfTipAngle) * outerR);
+        const ImVec2 p3(c.x + std::cos(a + halfBaseAngle) * innerR, c.y + std::sin(a + halfBaseAngle) * innerR);
+        dl->AddQuadFilled(p0, p1, p2, p3, color);
+    }
+    dl->AddCircleFilled(c, bodyR, color, 28);
+    dl->AddCircleFilled(c, holeR, holeColor, 20);
 }
 
 void DrawRepeatIcon(ImDrawList* dl, ImVec2 c, ImU32 color) {
@@ -2194,13 +2223,225 @@ void PlayTrack(AppState& state, const muzeon::TrackMetadata& track) {
     }
 }
 
+enum class WaveTrackAction {
+    None = 0,
+    Play = 1,
+    Download = 2,
+    Favorite = 3
+};
+
+void DownloadTrackToDir(AppState& state, const muzeon::TrackMetadata& track, const std::wstring& targetDir, bool isFav);
+
+void ResolveWaveTrackAsync(AppState& state, const std::string& trackId, WaveTrackAction action) {
+    auto ctrl = state.searchCtrl;
+    const uint64_t myWaveSeq = state.waveGenSeq.load();
+    const bool eng = state.isEnglish;
+    const auto rules = state.customRules;
+    muzeon::TrackMetadata targetCopy;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        for (auto& wt : state.waveTracks) {
+            if (wt.id == trackId) {
+                if (wt.waveResolveState == 1) {
+                    return; // Already resolving on demand
+                }
+                wt.waveResolveState = 1;
+                targetCopy = wt;
+                found = true;
+                state.statusMessage = std::string(T(eng,
+                    "Поиск полной версии: ",
+                    "Finding full version: ")) + wt.artist + " — " + wt.title + "...";
+                break;
+            }
+        }
+    }
+    if (!found) return;
+
+    std::thread([&state, ctrl, myWaveSeq, trackId, targetCopy, action, rules, eng]() mutable {
+        auto isCancelled = [&state, ctrl, myWaveSeq]() -> bool {
+            return ctrl->shuttingDown.load() || state.waveGenSeq.load() != myWaveSeq;
+        };
+        const bool ok = muzeon::ParserEngine::resolveFullVersionForTrack(targetCopy, rules, isCancelled);
+        std::lock_guard<std::mutex> guardLock(ctrl->m);
+        if (ctrl->destroyed || ctrl->shuttingDown.load() || state.waveGenSeq.load() != myWaveSeq) return;
+
+        {
+            std::lock_guard<std::mutex> lock(state.dataMutex);
+            for (auto& wt : state.waveTracks) {
+                if (wt.id == trackId) {
+                    if (ok) {
+                        wt = targetCopy;
+                    } else {
+                        wt.waveResolveState = -1;
+                    }
+                    break;
+                }
+            }
+            if (!ok) {
+                state.statusMessage = std::string(T(eng,
+                    "Полная версия не найдена: ",
+                    "Full version not found: ")) + targetCopy.artist + " — " + targetCopy.title;
+            } else if (action == WaveTrackAction::Play) {
+                state.statusMessage = std::string(T(eng,
+                    "Полная версия готова: ",
+                    "Full version ready: ")) + targetCopy.artist + " — " + targetCopy.title;
+            }
+        }
+
+        if (ok) {
+            if (action == WaveTrackAction::Play) {
+                std::lock_guard<std::mutex> lock(state.dataMutex);
+                state.pendingWavePlayTrack = targetCopy;
+                state.hasPendingWavePlay = true;
+            } else if (action == WaveTrackAction::Download) {
+                DownloadTrackToDir(state, targetCopy, state.downloadDir, false);
+            } else if (action == WaveTrackAction::Favorite) {
+                bool alreadyFav = false;
+                {
+                    std::lock_guard<std::mutex> lock(state.dataMutex);
+                    alreadyFav = IsTrackFavorite(state.favorites, targetCopy);
+                }
+                if (!alreadyFav) {
+                    ToggleFavorite(state, targetCopy);
+                }
+            }
+        }
+    }).detach();
+}
+
+void StartWaveBackgroundPreResolve(AppState& state, uint64_t myWaveSeq, size_t maxBatchCount) {
+    if (state.isWaveBatchResolving.exchange(true)) return;
+    auto ctrl = state.searchCtrl;
+    const auto rules = state.customRules;
+    const bool eng = state.isEnglish;
+
+    std::vector<muzeon::TrackMetadata> queue;
+    {
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        for (auto& wt : state.waveTracks) {
+            if (wt.waveResolveState == 0 && wt.streamUrl.empty()) {
+                wt.waveResolveState = 1;
+                queue.push_back(wt);
+                if (queue.size() >= maxBatchCount) break;
+            }
+        }
+    }
+    if (queue.empty()) {
+        state.isWaveBatchResolving.store(false);
+        return;
+    }
+
+    std::thread([&state, ctrl, myWaveSeq, queue = std::move(queue), rules, eng]() mutable {
+        auto isCancelled = [&state, ctrl, myWaveSeq]() -> bool {
+            return ctrl->shuttingDown.load() || state.waveGenSeq.load() != myWaveSeq;
+        };
+
+        std::atomic<size_t> cursor{ 0 };
+        const size_t workerCount = std::min<size_t>(3, queue.size());
+        std::vector<std::future<void>> workers;
+        workers.reserve(workerCount);
+        for (size_t w = 0; w < workerCount; ++w) {
+            workers.push_back(std::async(std::launch::async, [&]() {
+                while (!isCancelled()) {
+                    const size_t idx = cursor.fetch_add(1);
+                    if (idx >= queue.size()) break;
+
+                    muzeon::TrackMetadata copy = queue[idx];
+                    const bool ok = muzeon::ParserEngine::resolveFullVersionForTrack(copy, rules, isCancelled);
+                    if (isCancelled()) break;
+
+                    std::lock_guard<std::mutex> guardLock(ctrl->m);
+                    if (ctrl->destroyed || isCancelled()) break;
+                    std::lock_guard<std::mutex> lock(state.dataMutex);
+                    for (auto& wt : state.waveTracks) {
+                        if (wt.id == copy.id) {
+                            if (ok) {
+                                wt = copy;
+                            } else if (wt.waveResolveState == 1) {
+                                wt.waveResolveState = -1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        for (auto& wf : workers) wf.get();
+
+        std::lock_guard<std::mutex> guardLock(ctrl->m);
+        if (!ctrl->destroyed && !ctrl->shuttingDown.load() && state.waveGenSeq.load() == myWaveSeq) {
+            state.isWaveBatchResolving.store(false);
+            int readyCount = 0;
+            size_t totalCount = 0;
+            {
+                std::lock_guard<std::mutex> lock(state.dataMutex);
+                totalCount = state.waveTracks.size();
+                for (const auto& wt : state.waveTracks) {
+                    if (!wt.streamUrl.empty()) ++readyCount;
+                }
+                if (totalCount > 0 && state.activeTab == 2) {
+                    state.statusMessage = eng
+                        ? ("Wave: full versions ready " + std::to_string(readyCount) + " / " + std::to_string(totalCount))
+                        : ("Волна: полных версий готово " + std::to_string(readyCount) + " / " + std::to_string(totalCount));
+                }
+            }
+        } else {
+            state.isWaveBatchResolving.store(false);
+        }
+    }).detach();
+}
+
+void TriggerWaveLoad(AppState& state) {
+    auto ctrl = state.searchCtrl;
+    const uint64_t myWaveSeq = ++state.waveGenSeq;
+    state.isWaveBusy.store(true);
+    state.isWaveBatchResolving.store(false);
+
+    const bool eng = state.isEnglish;
+    const auto rules = state.customRules;
+    const int regIdx = std::clamp(state.waveRegionIdx, 0, 2);
+    const std::string region = (regIdx == 1) ? "ru" : ((regIdx == 2) ? "us" : "world");
+
+    {
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        state.waveTracks.clear();
+        state.statusMessage = T(eng,
+            "Загрузка чарта Shazam Top 200...",
+            "Loading Shazam Top 200 chart...");
+    }
+
+    std::thread([&state, ctrl, myWaveSeq, region, rules, eng]() {
+        std::string info;
+        auto chartTracks = muzeon::ParserEngine::fetchWaveChart(region, rules, info, eng);
+
+        std::lock_guard<std::mutex> guardLock(ctrl->m);
+        if (ctrl->destroyed || ctrl->shuttingDown.load() || state.waveGenSeq.load() != myWaveSeq) {
+            return;
+        }
+        const bool hasTracks = !chartTracks.empty();
+        {
+            std::lock_guard<std::mutex> lock(state.dataMutex);
+            state.waveTracks = std::move(chartTracks);
+            state.statusMessage = info;
+        }
+        state.isWaveBusy.store(false);
+
+        if (hasTracks) {
+            StartWaveBackgroundPreResolve(state, myWaveSeq, 15);
+        }
+    }).detach();
+}
+
 void PlayRelativeTrack(AppState& state, int delta) {
     std::vector<muzeon::TrackMetadata> snapshot;
     {
         std::lock_guard<std::mutex> lock(state.dataMutex);
         if (state.activeTab == 1 && !state.favorites.empty()) {
             snapshot = state.favorites;
-        } else if (state.activeTab == 4 && !state.detectedBrowserTracks.empty()) {
+        } else if (state.activeTab == 2 && !state.waveTracks.empty()) {
+            snapshot = state.waveTracks;
+        } else if (state.activeTab == 5 && !state.detectedBrowserTracks.empty()) {
             snapshot = state.detectedBrowserTracks;
         } else {
             snapshot = state.tracks;
@@ -2220,7 +2461,8 @@ void PlayRelativeTrack(AppState& state, int delta) {
         const auto& t = snapshot[visibleIdx[k]];
         if (t.id == state.currentTrack.id &&
             (t.streamUrl == state.currentTrack.streamUrl ||
-             (!t.id.empty() && t.source == "soundcloud" && state.currentTrack.source == "soundcloud"))) {
+             (!t.id.empty() && t.source == "soundcloud" && state.currentTrack.source == "soundcloud") ||
+             (!t.id.empty() && t.source == "wave" && state.currentTrack.source == "wave"))) {
             foundPos = static_cast<int>(k);
             break;
         }
@@ -2229,7 +2471,12 @@ void PlayRelativeTrack(AppState& state, int delta) {
     const int nextPos = (foundPos < 0)
         ? 0
         : ((foundPos + delta) % count + count) % count;
-    PlayTrack(state, snapshot[visibleIdx[static_cast<size_t>(nextPos)]]);
+    const auto& nextTrack = snapshot[visibleIdx[static_cast<size_t>(nextPos)]];
+    if (nextTrack.source == "wave" && nextTrack.streamUrl.empty()) {
+        ResolveWaveTrackAsync(state, nextTrack.id, WaveTrackAction::Play);
+    } else {
+        PlayTrack(state, nextTrack);
+    }
 }
 
 void DownloadTrackToDir(AppState& state, const muzeon::TrackMetadata& track, const std::wstring& targetDir, bool isFav) {
@@ -2589,6 +2836,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
         }
 
+        muzeon::TrackMetadata waveToPlay;
+        bool runWavePlay = false;
+        {
+            std::lock_guard<std::mutex> lock(state.dataMutex);
+            if (state.hasPendingWavePlay) {
+                waveToPlay = std::move(state.pendingWavePlayTrack);
+                state.hasPendingWavePlay = false;
+                runWavePlay = true;
+            }
+        }
+        if (runWavePlay) {
+            PlayTrack(state, waveToPlay);
+        }
+
         // Top Navigation Bar
         const float headerStartY = ImGui::GetCursorPosY();
         float headerCurX = ImGui::GetCursorPosX();
@@ -2623,15 +2884,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             favTabLabel += " (" + std::to_string(favoritesSnapshot.size()) + ")";
         }
         favTabLabel += "##tab_fav";
-        const char* tabLabels[6] = {
+        const char* tabLabels[7] = {
             T(en, "Поиск музыки##tab_search", "Music Search##tab_search"),
             favTabLabel.c_str(),
+            T(en, "Волна##tab_wave", "Wave##tab_wave"),
             T(en, "Поиск по тексту##tab_lyrics", "Lyrics Search##tab_lyrics"),
             T(en, "Нормалайзер##tab_norm", "Normalizer##tab_norm"),
             T(en, "Парсер по ссылке##tab_url", "URL Parser##tab_url"),
             T(en, "Конвертер##tab_conv", "Converter##tab_conv")
         };
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             ImGui::SetCursorPos(ImVec2(headerCurX, headerStartY));
             const bool active = (state.activeTab == i);
             if (active) {
@@ -2641,16 +2903,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             if (CenteredButton(tabLabels[i], ImVec2(0, 38.0f))) {
                 state.activeTab = i;
-                state.browser.setVisible(i == 4);
+                state.browser.setVisible(i == 5);
                 if (i == 1) SyncFavoritesDiskStatus(state);
-                if (i == 3) ScanSanitizerFolder(state);
-                if (i == 5 && !state.isConverting.load()) ScanConverterFolder(state);
+                if (i == 2 && state.waveTracks.empty() && !state.isWaveBusy.load()) TriggerWaveLoad(state);
+                if (i == 4) ScanSanitizerFolder(state);
+                if (i == 6 && !state.isConverting.load()) ScanConverterFolder(state);
             }
             ImGui::PopStyleColor(4);
             headerCurX += ImGui::GetItemRectSize().x + 8.0f;
         }
 
-        const float settingsBtnW = 138.0f;
+        const float settingsBtnW = 38.0f;
         const float rightEdgeX = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - settingsBtnW;
         const float statusX = headerCurX + 6.0f;
         const float maxStatusW = rightEdgeX - statusX - 14.0f;
@@ -2663,12 +2926,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
         ImGui::SetCursorPos(ImVec2(rightEdgeX, headerStartY));
         PushSecondaryButtonColors(state.isDarkTheme);
-        if (CenteredButton(T(en, "Настройки##open_settings", "Settings##open_settings"), ImVec2(settingsBtnW, 38.0f))) {
+        if (CenteredButton("##open_settings", ImVec2(settingsBtnW, 38.0f))) {
             snprintf(state.settingsDirBuf, sizeof(state.settingsDirBuf), "%s", WideToUtf8(state.downloadDir).c_str());
             state.settingsThemeDraft = state.themeMode;
             state.settingsLangDraft = state.langMode;
             state.settingsErrorText.clear();
             state.openSettingsPopup = true;
+        }
+        const bool gearHovered = ImGui::IsItemHovered();
+        const bool gearActive = ImGui::IsItemActive();
+        const ImVec2 gearMin = ImGui::GetItemRectMin();
+        const ImVec2 gearMax = ImGui::GetItemRectMax();
+        const ImVec2 gearCenter((gearMin.x + gearMax.x) * 0.5f, (gearMin.y + gearMax.y) * 0.5f);
+        const ImU32 gearColor = state.isDarkTheme ? IM_COL32(236, 242, 245, 255) : IM_COL32(24, 34, 48, 255);
+        const ImU32 gearHoleColor = state.isDarkTheme
+            ? (gearActive ? IM_COL32(51, 65, 70, 255) : (gearHovered ? IM_COL32(42, 54, 58, 255) : IM_COL32(29, 38, 41, 255)))
+            : (gearActive ? IM_COL32(194, 210, 200, 255) : (gearHovered ? IM_COL32(210, 222, 215, 255) : IM_COL32(228, 236, 231, 255)));
+        DrawGearIcon(ImGui::GetWindowDrawList(), gearCenter, 9.2f, gearColor, gearHoleColor);
+        if (gearHovered) {
+            ImGui::SetTooltip("%s", T(en, "Настройки", "Settings"));
         }
         ImGui::PopStyleColor(4);
 
@@ -3152,6 +3428,180 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::EndChild();
         } else if (state.activeTab == 2) {
+            // Wave Tab (Shazam Top 200 + Auto Full-Track Resolution)
+            std::vector<muzeon::TrackMetadata> waveSnapshot;
+            {
+                std::lock_guard<std::mutex> lock(state.dataMutex);
+                waveSnapshot = state.waveTracks;
+            }
+            int resolvedWaveCount = 0;
+            for (const auto& wt : waveSnapshot) {
+                if (!wt.streamUrl.empty()) ++resolvedWaveCount;
+            }
+
+            const char* waveRegionsRu[] = {
+                "Shazam Мир (Top 200)",
+                "Shazam Россия (Top 200)",
+                "Shazam США (Top 200)"
+            };
+            const char* waveRegionsEn[] = {
+                "Shazam World (Top 200)",
+                "Shazam Russia (Top 200)",
+                "Shazam USA (Top 200)"
+            };
+            if (CenteredComboBox("##wave_region", &state.waveRegionIdx, en ? waveRegionsEn : waveRegionsRu, 3, ImVec2(228.0f, 38.0f), state.isDarkTheme)) {
+                TriggerWaveLoad(state);
+            }
+
+            ImGui::SameLine();
+            PushAccentButtonColors();
+            const bool waveBusy = state.isWaveBusy.load();
+            if (CenteredButton(waveBusy ? T(en, "Загрузка...##wave_ref", "Loading...##wave_ref") : T(en, "Обновить волну##wave_ref", "Refresh Wave##wave_ref"), ImVec2(158.0f, 38.0f)) && !waveBusy) {
+                TriggerWaveLoad(state);
+            }
+            ImGui::PopStyleColor(4);
+
+            ImGui::SameLine();
+            PushSecondaryButtonColors(state.isDarkTheme);
+            const bool waveBatchBusy = state.isWaveBatchResolving.load();
+            if (CenteredButton(waveBatchBusy ? T(en, "Поиск полных...##wave_batch", "Resolving...##wave_batch") : T(en, "Найти полные (+20)##wave_batch", "Find Full (+20)##wave_batch"), ImVec2(174.0f, 38.0f)) && !waveBusy && !waveBatchBusy) {
+                StartWaveBackgroundPreResolve(state, state.waveGenSeq.load(), 20);
+            }
+            ImGui::SameLine();
+            if (CenteredButton(T(en, "Открыть папку##wave_open", "Open Folder##wave_open"), ImVec2(138.0f, 38.0f))) {
+                OpenFolderInExplorer(state.downloadDir);
+            }
+            ImGui::PopStyleColor(4);
+
+            ImGui::SameLine();
+            DrawSortToggleButton(state);
+
+            const auto visibleWaveIdx = BuildFilteredSortedTrackIndices(waveSnapshot, activeFilterTokens, activeSortMode, false);
+            DrawSortFilterBar(state, visibleWaveIdx.size(), waveSnapshot.size(), true);
+
+            ImGui::TextDisabled(
+                T(en, "Чарт Shazam Top 200 · Автопоиск полных версий без 30-сек тизеров (готово %d из %zu)",
+                      "Shazam Top 200 Chart · Auto matching full tracks (no 30s teasers) · Ready %d of %zu"),
+                resolvedWaveCount, waveSnapshot.size()
+            );
+
+            const float wavePaneH = std::max(140.0f, ImGui::GetContentRegionAvail().y - playerReserve);
+            ImGui::BeginChild("WavePane", ImVec2(0, wavePaneH), true);
+            if (waveSnapshot.empty()) {
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 24.0f);
+                ImGui::TextDisabled("%s", waveBusy
+                    ? T(en, "Загрузка чарта Shazam Top 200...", "Loading Shazam Top 200 chart...")
+                    : T(en, "Нажмите «Обновить волну», чтобы загрузить актуальный чарт треков и подобрать полные версии.",
+                            "Click «Refresh Wave» to load the live chart and match full tracks."));
+            } else if (ImGui::BeginTable("WaveTable", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 46.0f);
+                ImGui::TableSetupColumn(T(en, "Трек и метаданные", "Track & Metadata"), ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn(T(en, "Время", "Duration"), ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                ImGui::TableSetupColumn(T(en, "Полная версия", "Full Version"), ImGuiTableColumnFlags_WidthFixed, 186.0f);
+                ImGui::TableSetupColumn(T(en, "Действия", "Actions"), ImGuiTableColumnFlags_WidthFixed, 276.0f);
+                ImGui::TableHeadersRow();
+
+                for (size_t rowPos = 0; rowPos < visibleWaveIdx.size(); ++rowPos) {
+                    const size_t i = visibleWaveIdx[rowPos];
+                    const auto& t = waveSnapshot[i];
+                    const bool isResolved = !t.streamUrl.empty();
+                    const bool isResolving = (t.waveResolveState == 1);
+                    const bool isNotFound = (t.waveResolveState == -1 && !isResolved);
+
+                    const bool isThisTrack = state.hasCurrentTrack &&
+                                             (activePlayingId == t.id) &&
+                                             (!t.streamUrl.empty() && activeStreamUrl == t.streamUrl);
+                    const bool isCurrentPlaying = isThisTrack && playerPlaying;
+                    const bool isFav = isResolved && IsTrackFavorite(favoritesSnapshot, t);
+
+                    ImGui::TableNextRow(ImGuiTableRowFlags_None, 52.0f);
+                    ImGui::PushID(static_cast<int>(i));
+
+                    const ImVec4 mutedCol = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                    const ImVec4 okCol = state.isDarkTheme
+                        ? ImVec4(0.18f, 0.86f, 0.28f, 1.0f)
+                        : ImVec4(0.04f, 0.55f, 0.08f, 1.0f);
+                    const ImVec4 warnCol = state.isDarkTheme
+                        ? ImVec4(0.95f, 0.72f, 0.22f, 1.0f)
+                        : ImVec4(0.75f, 0.45f, 0.04f, 1.0f);
+
+                    ImGui::TableNextColumn();
+                    SelectableCellText("##rank", std::to_string(t.chartRank > 0 ? t.chartRank : static_cast<int>(i + 1)), &mutedCol);
+
+                    ImGui::TableNextColumn();
+                    SelectableCellText("##wtrk", t.artist + " — " + t.title);
+
+                    ImGui::TableNextColumn();
+                    SelectableCellText("##wdur", FormatDurationCol(t.durationSec), &mutedCol);
+
+                    ImGui::TableNextColumn();
+                    if (isResolved) {
+                        SelectableCellText("##wsrc", t.sourceLabel, &okCol);
+                    } else if (isResolving) {
+                        SelectableCellText("##wsrc", T(en, "Поиск полной...", "Finding full..."), &warnCol);
+                    } else if (isNotFound) {
+                        SelectableCellText("##wsrc", T(en, "Не найдена (повтор)", "Not found (retry)"), &mutedCol);
+                    } else {
+                        SelectableCellText("##wsrc", T(en, "Нажмите для поиска", "Click to resolve"), &mutedCol);
+                    }
+
+                    ImGui::TableNextColumn();
+                    {
+                        const ImVec2 hPos = ImGui::GetCursorScreenPos();
+                        PushSecondaryButtonColors(state.isDarkTheme);
+                        if (CenteredButton("##wfav", ImVec2(38.0f, 34.0f))) {
+                            if (isResolved) {
+                                ToggleFavorite(state, t);
+                            } else if (!isResolving) {
+                                ResolveWaveTrackAsync(state, t.id, WaveTrackAction::Favorite);
+                            }
+                        }
+                        ImGui::PopStyleColor(4);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s", isFav
+                                ? T(en, "Убрать из избранного", "Remove from Favorites")
+                                : T(en, "Найти полную версию и добавить в избранное", "Resolve full track and add to Favorites"));
+                        }
+                        const ImU32 heartCol = isFav
+                            ? IM_COL32(18, 212, 0, 255)
+                            : (state.isDarkTheme ? IM_COL32(158, 172, 178, 255) : IM_COL32(95, 108, 118, 255));
+                        DrawHeartIcon(ImGui::GetWindowDrawList(), ImVec2(hPos.x + 19.0f, hPos.y + 16.0f), 8.2f, isFav, heartCol);
+                    }
+                    ImGui::SameLine();
+
+                    if (isCurrentPlaying) PushAccentButtonColors();
+                    else PushSecondaryButtonColors(state.isDarkTheme);
+                    const char* playBtnText = isResolving
+                        ? T(en, "Поиск...##wplay", "Finding...##wplay")
+                        : (isCurrentPlaying ? T(en, "Пауза##wplay", "Pause##wplay") : T(en, "Слушать##wplay", "Play##wplay"));
+                    if (CenteredButton(playBtnText, ImVec2(98.0f, 34.0f)) && !isResolving) {
+                        if (isThisTrack) {
+                            state.player.togglePlayPause();
+                        } else if (isResolved) {
+                            PlayTrack(state, t);
+                        } else {
+                            ResolveWaveTrackAsync(state, t.id, WaveTrackAction::Play);
+                        }
+                    }
+                    ImGui::PopStyleColor(4);
+
+                    ImGui::SameLine();
+                    PushAccentButtonColors();
+                    if (CenteredButton(T(en, "Скачать##wdl", "Download##wdl"), ImVec2(104.0f, 34.0f)) && !isResolving) {
+                        if (isResolved) {
+                            DownloadTrackToDir(state, t, state.downloadDir, false);
+                        } else {
+                            ResolveWaveTrackAsync(state, t.id, WaveTrackAction::Download);
+                        }
+                    }
+                    ImGui::PopStyleColor(4);
+
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndChild();
+        } else if (state.activeTab == 3) {
             // Lyrics Search Tab
             ImGui::BeginChild("LyricsInputCard", ImVec2(0, 196.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::TextUnformatted(T(en,
@@ -3251,7 +3701,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 ImGui::EndTable();
             }
             ImGui::EndChild();
-        } else if (state.activeTab == 3) {
+        } else if (state.activeTab == 4) {
             // Normalizer Tab
             ImGui::BeginChild("SanitizeTopCard", ImVec2(0, 142.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
             ImGui::TextUnformatted(T(en,
@@ -3493,7 +3943,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                     DeduplicateFolderTargetNames(state.sanFiles, fs::path(muzeon::HttpClient::utf8ToWide(sanOutDirCopy)));
                 }
             }
-        } else if (state.activeTab == 4) {
+        } else if (state.activeTab == 5) {
             ImGui::TextDisabled("%s", T(en,
                 "Утилита: вставьте ссылку на трек/плейлист SoundCloud, zaycev.net, muzritm.top, archive.org/details/... или музыкальную страницу, чтобы извлечь аудио.",
                 "Paste a SoundCloud, zaycev.net, muzritm.top, archive.org/details/... link, or any music page URL to extract audio."));
@@ -3672,7 +4122,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 }
                 ImGui::EndChild();
             }
-        } else if (state.activeTab == 5) {
+        } else if (state.activeTab == 6) {
             // Audio Converter Tab
             const bool convBusy = state.isConverting.load();
 
@@ -4277,6 +4727,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     state.convCancelRequested.store(true);
+    ++state.waveGenSeq;
     state.searchCtrl->shuttingDown.store(true);
     ++state.searchCtrl->activeSeq;
     {
