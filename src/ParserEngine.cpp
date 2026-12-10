@@ -185,12 +185,38 @@ std::string foldForMatch(const std::string& input) {
         }
     };
     replaceAll("é", "e"); replaceAll("É", "e");
-    replaceAll("è", "e"); replaceAll("ê", "e"); replaceAll("ë", "e");
-    replaceAll("á", "a"); replaceAll("à", "a"); replaceAll("â", "a"); replaceAll("ä", "a");
-    replaceAll("í", "i"); replaceAll("ì", "i"); replaceAll("î", "i"); replaceAll("ï", "i");
-    replaceAll("ó", "o"); replaceAll("ò", "o"); replaceAll("ô", "o"); replaceAll("ö", "o");
-    replaceAll("ú", "u"); replaceAll("ù", "u"); replaceAll("û", "u"); replaceAll("ü", "u");
-    replaceAll("ç", "c"); replaceAll("ñ", "n");
+    replaceAll("è", "e"); replaceAll("È", "e");
+    replaceAll("ê", "e"); replaceAll("Ê", "e");
+    replaceAll("ë", "e"); replaceAll("Ë", "e");
+    replaceAll("á", "a"); replaceAll("Á", "a");
+    replaceAll("à", "a"); replaceAll("À", "a");
+    replaceAll("â", "a"); replaceAll("Â", "a");
+    replaceAll("ä", "a"); replaceAll("Ä", "a");
+    replaceAll("å", "a"); replaceAll("Å", "a");
+    replaceAll("í", "i"); replaceAll("Í", "i");
+    replaceAll("ì", "i"); replaceAll("Ì", "i");
+    replaceAll("î", "i"); replaceAll("Î", "i");
+    replaceAll("ï", "i"); replaceAll("Ï", "i");
+    replaceAll("ó", "o"); replaceAll("Ó", "o");
+    replaceAll("ò", "o"); replaceAll("Ò", "o");
+    replaceAll("ô", "o"); replaceAll("Ô", "o");
+    replaceAll("ö", "o"); replaceAll("Ö", "o");
+    replaceAll("ø", "o"); replaceAll("Ø", "o");
+    replaceAll("ú", "u"); replaceAll("Ú", "u");
+    replaceAll("ù", "u"); replaceAll("Ù", "u");
+    replaceAll("û", "u"); replaceAll("Û", "u");
+    replaceAll("ü", "u"); replaceAll("Ü", "u");
+    replaceAll("ç", "c"); replaceAll("Ç", "c");
+    replaceAll("ñ", "n"); replaceAll("Ñ", "n");
+    replaceAll("š", "s"); replaceAll("Š", "s");
+    replaceAll("ž", "z"); replaceAll("Ž", "z");
+    replaceAll("č", "c"); replaceAll("Č", "c");
+    replaceAll("ł", "l"); replaceAll("Ł", "l");
+    replaceAll("ś", "s"); replaceAll("Ś", "s");
+    replaceAll("ń", "n"); replaceAll("Ń", "n");
+    replaceAll("ź", "z"); replaceAll("Ź", "z");
+    replaceAll("ż", "z"); replaceAll("Ż", "z");
+    replaceAll("ß", "ss");
 
     std::string out;
     out.reserve(s.size());
@@ -2429,6 +2455,498 @@ SourceResult searchZaycevNet(const std::string& query, const std::vector<std::st
     return sr;
 }
 
+// 15b. DLE data-track catalogs (mp3uk.net, muzrecord.com)
+std::vector<TrackMetadata> parseDleDataTrackHtml(
+    const std::string& html,
+    const std::string& origin,
+    const std::string& sourceId,
+    const std::string& sourceLabel,
+    const std::vector<std::string>& customRules
+) {
+    std::vector<TrackMetadata> tracks;
+    if (html.empty()) return tracks;
+
+    static const std::regex attrTrackRe(
+        R"re(data-track\s*=\s*["']([^"']+)["'])re",
+        std::regex_constants::icase
+    );
+    static const std::regex attrTitleRe(
+        R"re(data-title\s*=\s*["']([^"']+)["'])re",
+        std::regex_constants::icase
+    );
+    static const std::regex attrArtistRe(
+        R"re(data-artist\s*=\s*["']([^"']+)["'])re",
+        std::regex_constants::icase
+    );
+    static const std::regex attrImgRe(
+        R"re(data-img\s*=\s*["']([^"']+)["'])re",
+        std::regex_constants::icase
+    );
+    static const std::regex durRe(R"(\b(\d{1,2}:\d{2})\b)");
+
+    std::unordered_set<std::string> seenUrls;
+    size_t pos = 0;
+    while (pos < html.size() && tracks.size() < 60) {
+        const size_t hit = findAsciiNoCase(html, "data-track", pos);
+        if (hit == std::string::npos) break;
+
+        size_t tagStart = html.rfind('<', hit);
+        if (tagStart == std::string::npos || hit - tagStart > 1200) {
+            tagStart = (hit > 320) ? (hit - 320) : 0;
+        }
+        size_t tagEnd = html.find('>', hit);
+        if (tagEnd == std::string::npos || tagEnd - tagStart > 1800) {
+            tagEnd = std::min(html.size(), hit + 700);
+        }
+        const size_t cardEnd = std::min(html.size(), tagEnd + 700);
+        pos = hit + 10;
+
+        const std::string tag = html.substr(tagStart, tagEnd - tagStart + 1);
+        const std::string card = html.substr(tagStart, cardEnd - tagStart);
+
+        std::smatch tm;
+        if (!std::regex_search(tag, tm, attrTrackRe) || tm.size() < 2) continue;
+        const std::string rawStream = decodeHtmlEntities(tm[1].str());
+        const std::string streamUrl = resolveUrl(origin, rawStream);
+        if (!isValidStreamUrlSyntax(streamUrl) || !seenUrls.insert(streamUrl).second) continue;
+
+        std::string title;
+        std::string artist;
+        std::string artwork;
+        std::smatch m;
+        if (std::regex_search(tag, m, attrTitleRe) && m.size() > 1) {
+            title = cleanScrapedText(m[1].str());
+        }
+        if (std::regex_search(tag, m, attrArtistRe) && m.size() > 1) {
+            artist = cleanScrapedText(m[1].str());
+        }
+        if (std::regex_search(tag, m, attrImgRe) && m.size() > 1) {
+            artwork = resolveUrl(origin, decodeHtmlEntities(m[1].str()));
+        }
+        if (title.empty()) continue;
+        if (artist.empty()) artist = sourceLabel;
+
+        int durationSec = 0;
+        if (std::regex_search(card, m, durRe) && m.size() > 1) {
+            durationSec = parseDurationSec(m[1].str());
+        }
+
+        TrackMetadata t;
+        t.id = sourceId + "-" + std::to_string(std::hash<std::string>{}(streamUrl));
+        t.source = sourceId;
+        t.sourceLabel = sourceLabel;
+        t.sourceUrl = origin + "/";
+        t.streamUrl = streamUrl;
+        t.artist = artist;
+        t.title = title;
+        t.album = sourceLabel;
+        t.year = "—";
+        t.durationSec = durationSec;
+        t.artworkUrl = artwork;
+        t.format = formatFromFilename(streamUrl);
+        t.bitrate = "Full · " + t.format;
+        t.isFullTrack = true;
+
+        std::string extLower = t.format;
+        std::transform(extLower.begin(), extLower.end(), extLower.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        t.rawFilename = t.artist + " - " + t.title + "." + extLower;
+        const auto san = Sanitizer::cleanFilename(t.rawFilename, customRules);
+        t.cleanFilename = san.cleaned;
+        t.removedAds = san.removedFragments;
+        tracks.push_back(std::move(t));
+    }
+
+    if (tracks.empty()) {
+        tracks = parseHtmlCatalogTracks(html, origin, sourceId, sourceLabel, customRules);
+    }
+    return tracks;
+}
+
+SourceResult searchMp3Uk(const std::string& query, const std::vector<std::string>& customRules) {
+    SourceResult sr;
+    sr.label = "mp3uk.net";
+    sr.requiresUrlProbe = true;
+    sr.referer = "https://mp3uk.net/";
+    const std::string trimmed = trimCopy(query);
+    if (trimmed.empty()) return sr;
+
+    const std::string form = "do=search&subaction=search&story=" + HttpClient::urlEncode(trimmed);
+    HttpResponse res = HttpClient::postForm(
+        "https://mp3uk.net/index.php?do=search",
+        form,
+        { "Origin: https://mp3uk.net" },
+        7500,
+        sr.referer
+    );
+    if (!res.ok() || res.text().find("data-track") == std::string::npos) {
+        const HttpResponse alt = HttpClient::get(
+            "https://mp3uk.net/index.php?do=search&subaction=search&story=" + HttpClient::urlEncode(trimmed),
+            7000,
+            sr.referer
+        );
+        if (alt.ok()) res = alt;
+    }
+    if (!res.ok()) return sr;
+
+    sr.cookie = res.setCookie;
+    sr.tracks = parseDleDataTrackHtml(res.text(), "https://mp3uk.net", "mp3uk", "mp3uk.net", customRules);
+    for (auto& t : sr.tracks) {
+        t.httpCookie = sr.cookie;
+    }
+    return sr;
+}
+
+SourceResult searchMuzrecord(const std::string& query, const std::vector<std::string>& customRules) {
+    SourceResult sr;
+    sr.label = "muzrecord.com";
+    sr.requiresUrlProbe = true;
+    sr.referer = "https://muzrecord.com/";
+    const std::string trimmed = trimCopy(query);
+    if (trimmed.empty()) return sr;
+
+    const std::string form = "do=search&subaction=search&story=" + HttpClient::urlEncode(trimmed);
+    HttpResponse res = HttpClient::postForm(
+        "https://muzrecord.com/index.php?do=search",
+        form,
+        { "Origin: https://muzrecord.com" },
+        7500,
+        sr.referer
+    );
+    if (!res.ok() || res.text().find("data-track") == std::string::npos) {
+        const HttpResponse alt = HttpClient::get(
+            "https://muzrecord.com/index.php?do=search&subaction=search&story=" + HttpClient::urlEncode(trimmed),
+            7000,
+            sr.referer
+        );
+        if (alt.ok()) res = alt;
+    }
+    if (!res.ok()) return sr;
+
+    sr.cookie = res.setCookie;
+    sr.tracks = parseDleDataTrackHtml(res.text(), "https://muzrecord.com", "muzrecord", "muzrecord.com", customRules);
+    for (auto& t : sr.tracks) {
+        t.httpCookie = sr.cookie;
+    }
+    return sr;
+}
+
+// 15c. lmusic.kz (c-card-mp3 with /api/stream/{id})
+SourceResult searchLmusicKz(const std::string& query, const std::vector<std::string>& customRules) {
+    SourceResult sr;
+    sr.label = "lmusic.kz";
+    sr.requiresUrlProbe = true;
+    sr.referer = "https://lmusic.kz/";
+    const std::string trimmed = trimCopy(query);
+    if (trimmed.empty()) return sr;
+
+    const std::string searchUrl = "https://lmusic.kz/search?q=" + HttpClient::urlEncode(trimmed);
+    const HttpResponse res = HttpClient::get(searchUrl, 7500, sr.referer);
+    if (!res.ok()) return sr;
+
+    sr.cookie = res.setCookie;
+    const std::string html = res.text();
+    const std::string origin = "https://lmusic.kz";
+
+    static const std::regex idRe(R"re(data-mp3_id\s*=\s*["'](\d+)["'])re", std::regex_constants::icase);
+    static const std::regex artistRe(R"re(data-artist_name\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex songRe(R"re(data-song_name\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex coverRe(R"re(data-cover_url\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex urlRe(R"re(data-url\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex srcRe(R"re(data-src_url\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex dlRe(R"re(data-download_url\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex durRe(R"re(c-card-mp3__duration[^>]*>\s*(\d{1,2}:\d{2}))re", std::regex_constants::icase);
+
+    std::unordered_set<std::string> seenUrls;
+    size_t pos = 0;
+    while (pos < html.size() && sr.tracks.size() < 60) {
+        const size_t hit = html.find("c-card-mp3 ", pos);
+        const size_t hitQuote = html.find("c-card-mp3\"", pos);
+        size_t cardPos = hit;
+        if (hitQuote != std::string::npos && (cardPos == std::string::npos || hitQuote < cardPos)) {
+            cardPos = hitQuote;
+        }
+        if (cardPos == std::string::npos) break;
+
+        size_t openEnd = html.find('>', cardPos);
+        if (openEnd == std::string::npos) break;
+        const size_t nextCard = html.find("c-card-mp3 js-item-mp3", cardPos + 20);
+        const size_t cardEnd = std::min(
+            html.size(),
+            (nextCard != std::string::npos && nextCard - cardPos < 2600) ? nextCard : (cardPos + 2400)
+        );
+        pos = cardPos + 20;
+
+        const std::string tag = html.substr(cardPos, openEnd - cardPos + 1);
+        const std::string card = html.substr(cardPos, cardEnd - cardPos);
+
+        std::string streamUrl;
+        std::smatch m;
+        if (std::regex_search(tag, m, srcRe) && m.size() > 1) {
+            streamUrl = resolveUrl(origin, decodeHtmlEntities(m[1].str()));
+        } else if (std::regex_search(tag, m, dlRe) && m.size() > 1) {
+            streamUrl = resolveUrl(origin, decodeHtmlEntities(m[1].str()));
+        } else if (std::regex_search(tag, m, idRe) && m.size() > 1) {
+            streamUrl = origin + "/api/stream/" + m[1].str();
+        }
+        if (!isValidStreamUrlSyntax(streamUrl) || !seenUrls.insert(streamUrl).second) continue;
+
+        std::string title;
+        std::string artist;
+        std::string artwork;
+        std::string detailUrl = searchUrl;
+        std::string trackId;
+
+        if (std::regex_search(tag, m, songRe) && m.size() > 1) title = cleanScrapedText(m[1].str());
+        if (std::regex_search(tag, m, artistRe) && m.size() > 1) artist = cleanScrapedText(m[1].str());
+        if (std::regex_search(tag, m, coverRe) && m.size() > 1) artwork = resolveUrl(origin, decodeHtmlEntities(m[1].str()));
+        if (std::regex_search(tag, m, urlRe) && m.size() > 1) detailUrl = resolveUrl(origin, decodeHtmlEntities(m[1].str()));
+        if (std::regex_search(tag, m, idRe) && m.size() > 1) trackId = m[1].str();
+        if (title.empty()) continue;
+        if (artist.empty()) artist = "lmusic.kz";
+
+        int durationSec = 0;
+        if (std::regex_search(card, m, durRe) && m.size() > 1) {
+            durationSec = parseDurationSec(m[1].str());
+        }
+
+        TrackMetadata t;
+        t.id = trackId.empty()
+            ? ("lmusic-" + std::to_string(std::hash<std::string>{}(streamUrl)))
+            : ("lmusic-" + trackId);
+        t.source = "lmusic";
+        t.sourceLabel = "lmusic.kz";
+        t.sourceUrl = detailUrl;
+        t.streamUrl = streamUrl;
+        t.httpCookie = sr.cookie;
+        t.artist = artist;
+        t.title = title;
+        t.album = "lmusic.kz";
+        t.year = "—";
+        t.durationSec = durationSec;
+        t.artworkUrl = artwork;
+        t.format = "MP3";
+        t.bitrate = "Full · MP3";
+        t.isFullTrack = true;
+        t.rawFilename = t.artist + " - " + t.title + ".mp3";
+        const auto san = Sanitizer::cleanFilename(t.rawFilename, customRules);
+        t.cleanFilename = san.cleaned;
+        t.removedAds = san.removedFragments;
+        sr.tracks.push_back(std::move(t));
+    }
+    return sr;
+}
+
+// 15d. mp3bob.ru (DLE catalog with data-url-hq for full tracks, skipping *_sample.mp3)
+SourceResult searchMp3Bob(const std::string& query, const std::vector<std::string>& customRules) {
+    SourceResult sr;
+    sr.label = "mp3bob.ru";
+    sr.requiresUrlProbe = true;
+    sr.referer = "https://mp3bob.ru/";
+    const std::string trimmed = trimCopy(query);
+    if (trimmed.empty()) return sr;
+
+    const std::string form = "do=search&subaction=search&story=" + HttpClient::urlEncode(trimmed);
+    HttpResponse res = HttpClient::postForm(
+        "https://mp3bob.ru/index.php?do=search",
+        form,
+        { "Origin: https://mp3bob.ru" },
+        7500,
+        sr.referer
+    );
+    if (!res.ok() || res.text().find("data-url-hq") == std::string::npos) {
+        const HttpResponse alt = HttpClient::get(
+            "https://mp3bob.ru/?do=search&subaction=search&story=" + HttpClient::urlEncode(trimmed),
+            7000,
+            sr.referer
+        );
+        if (alt.ok() && alt.text().find("data-url-hq") != std::string::npos) {
+            res = alt;
+        }
+    }
+    if (!res.ok()) return sr;
+
+    sr.cookie = res.setCookie;
+    const std::string html = res.text();
+    const std::string origin = "https://mp3bob.ru";
+
+    static const std::regex hqRe(R"re(data-url-hq\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex fallbackUrlRe(R"re(data-url\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex titleRe(R"re(class\s*=\s*["'][^"']*song_nazv[^"']*["'][^>]*>([\s\S]{1,220}?)</span>)re", std::regex_constants::icase);
+    static const std::regex artistRe(R"re(class\s*=\s*["'][^"']*song_artist[^"']*["'][^>]*>([\s\S]{1,220}?)</span>)re", std::regex_constants::icase);
+    static const std::regex detailRe(R"re(href\s*=\s*["']([^"']*/news/[^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex durRe(R"(\b(\d{1,2}:\d{2})\b)");
+
+    std::unordered_set<std::string> seenUrls;
+    size_t pos = 0;
+    while (pos < html.size() && sr.tracks.size() < 60) {
+        const size_t hit = html.find("class=\"song-item\"", pos);
+        if (hit == std::string::npos) break;
+        const size_t nextHit = html.find("class=\"song-item\"", hit + 17);
+        const size_t cardEnd = std::min(
+            html.size(),
+            (nextHit != std::string::npos && nextHit - hit < 2200) ? nextHit : (hit + 1800)
+        );
+        pos = hit + 17;
+
+        const std::string card = html.substr(hit, cardEnd - hit);
+        std::string rawStream;
+        std::smatch m;
+        if (std::regex_search(card, m, hqRe) && m.size() > 1) {
+            rawStream = decodeHtmlEntities(m[1].str());
+        } else if (std::regex_search(card, m, fallbackUrlRe) && m.size() > 1) {
+            const std::string cand = decodeHtmlEntities(m[1].str());
+            if (cand.find("_sample.") == std::string::npos) {
+                rawStream = cand;
+            }
+        }
+        if (rawStream.empty()) continue;
+
+        const std::string streamUrl = resolveUrl(origin, rawStream);
+        if (!isValidStreamUrlSyntax(streamUrl) || !seenUrls.insert(streamUrl).second) continue;
+
+        std::string title;
+        std::string artist;
+        std::string detailUrl = sr.referer;
+        if (std::regex_search(card, m, titleRe) && m.size() > 1) title = cleanScrapedText(stripHtmlTags(m[1].str()));
+        if (std::regex_search(card, m, artistRe) && m.size() > 1) artist = cleanScrapedText(stripHtmlTags(m[1].str()));
+        if (std::regex_search(card, m, detailRe) && m.size() > 1) detailUrl = resolveUrl(origin, decodeHtmlEntities(m[1].str()));
+        if (title.empty()) continue;
+        if (artist.empty()) artist = "mp3bob.ru";
+
+        int durationSec = 0;
+        if (std::regex_search(card, m, durRe) && m.size() > 1) {
+            durationSec = parseDurationSec(m[1].str());
+        }
+
+        TrackMetadata t;
+        t.id = "mp3bob-" + std::to_string(std::hash<std::string>{}(streamUrl));
+        t.source = "mp3bob";
+        t.sourceLabel = "mp3bob.ru";
+        t.sourceUrl = detailUrl;
+        t.streamUrl = streamUrl;
+        t.httpCookie = sr.cookie;
+        t.artist = artist;
+        t.title = title;
+        t.album = "mp3bob.ru";
+        t.year = "—";
+        t.durationSec = durationSec;
+        t.format = formatFromFilename(streamUrl);
+        t.bitrate = "HQ · " + t.format;
+        t.isFullTrack = true;
+
+        std::string extLower = t.format;
+        std::transform(extLower.begin(), extLower.end(), extLower.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        t.rawFilename = t.artist + " - " + t.title + "." + extLower;
+        const auto san = Sanitizer::cleanFilename(t.rawFilename, customRules);
+        t.cleanFilename = san.cleaned;
+        t.removedAds = san.removedFragments;
+        sr.tracks.push_back(std::move(t));
+    }
+    return sr;
+}
+
+// 15e. populars-music.ru (vk-track-item / data-track-url catalog)
+SourceResult searchPopularsMusic(const std::string& query, const std::vector<std::string>& customRules) {
+    SourceResult sr;
+    sr.label = "populars-music.ru";
+    sr.requiresUrlProbe = true;
+    sr.referer = "https://populars-music.ru/";
+    const std::string trimmed = trimCopy(query);
+    if (trimmed.empty()) return sr;
+
+    const std::string url =
+        "https://populars-music.ru/index.php?do=search&subaction=search&story=" + HttpClient::urlEncode(trimmed);
+    const HttpResponse res = HttpClient::get(url, 7500, sr.referer);
+    if (!res.ok()) return sr;
+
+    sr.cookie = res.setCookie;
+    const std::string html = res.text();
+    const std::string origin = "https://populars-music.ru";
+
+    static const std::regex trackUrlRe(R"re(data-track-url\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex trackTitleRe(R"re(data-track-title\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex trackArtistRe(R"re(data-track-artist\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex trackCoverRe(R"re(data-track-cover\s*=\s*["']([^"']+)["'])re", std::regex_constants::icase);
+    static const std::regex durRe(R"(\b(\d{1,2}:\d{2})\b)");
+
+    std::unordered_set<std::string> seenUrls;
+    size_t pos = 0;
+    while (pos < html.size() && sr.tracks.size() < 60) {
+        const size_t hit = findAsciiNoCase(html, "data-track-url", pos);
+        if (hit == std::string::npos) break;
+
+        size_t tagStart = html.rfind('<', hit);
+        if (tagStart == std::string::npos || hit - tagStart > 1000) {
+            tagStart = (hit > 240) ? (hit - 240) : 0;
+        }
+        size_t tagEnd = html.find('>', hit);
+        if (tagEnd == std::string::npos || tagEnd - tagStart > 2200) {
+            tagEnd = std::min(html.size(), hit + 900);
+        }
+        const size_t cardEnd = std::min(html.size(), tagEnd + 900);
+        pos = hit + 14;
+
+        const std::string tag = html.substr(tagStart, tagEnd - tagStart + 1);
+        const std::string card = html.substr(tagStart, cardEnd - tagStart);
+
+        std::smatch m;
+        if (!std::regex_search(tag, m, trackUrlRe) || m.size() < 2) continue;
+        const std::string streamUrl = resolveUrl(origin, decodeHtmlEntities(m[1].str()));
+        if (!isValidStreamUrlSyntax(streamUrl) || !seenUrls.insert(streamUrl).second) continue;
+
+        std::string title;
+        std::string artist;
+        std::string artwork;
+        if (std::regex_search(tag, m, trackTitleRe) && m.size() > 1) title = cleanScrapedText(m[1].str());
+        if (std::regex_search(tag, m, trackArtistRe) && m.size() > 1) artist = cleanScrapedText(m[1].str());
+        if (std::regex_search(tag, m, trackCoverRe) && m.size() > 1) {
+            const std::string rawCov = decodeHtmlEntities(m[1].str());
+            if (rawCov.find("no-image") == std::string::npos) {
+                artwork = resolveUrl(origin, rawCov);
+            }
+        }
+        if (title.empty()) continue;
+        if (artist.empty()) artist = "populars-music.ru";
+
+        int durationSec = 0;
+        if (std::regex_search(card, m, durRe) && m.size() > 1) {
+            durationSec = parseDurationSec(m[1].str());
+        }
+
+        TrackMetadata t;
+        t.id = "popmus-" + std::to_string(std::hash<std::string>{}(streamUrl));
+        t.source = "popmus";
+        t.sourceLabel = "populars-music.ru";
+        t.sourceUrl = origin + "/";
+        t.streamUrl = streamUrl;
+        t.httpCookie = sr.cookie;
+        t.artist = artist;
+        t.title = title;
+        t.album = "populars-music.ru";
+        t.year = "—";
+        t.durationSec = durationSec;
+        t.artworkUrl = artwork;
+        t.format = formatFromFilename(streamUrl);
+        t.bitrate = "Full · " + t.format;
+        t.isFullTrack = true;
+
+        std::string extLower = t.format;
+        std::transform(extLower.begin(), extLower.end(), extLower.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        t.rawFilename = t.artist + " - " + t.title + "." + extLower;
+        const auto san = Sanitizer::cleanFilename(t.rawFilename, customRules);
+        t.cleanFilename = san.cleaned;
+        t.removedAds = san.removedFragments;
+        sr.tracks.push_back(std::move(t));
+    }
+    return sr;
+}
+
 // 16. Wave (Shazam Top 200 Chart + Full-Track Matching)
 std::string cleanWaveTrackTitleForSearch(const std::string& rawTitle) {
     static const std::regex featParenRe(
@@ -2716,17 +3234,177 @@ std::vector<TrackMetadata> parseDeezerChartFeed(
     return tracks;
 }
 
+std::vector<TrackMetadata> parseItunesRssFeed(
+    const std::string& body,
+    const std::string& region,
+    const std::string& chartLabel,
+    const std::string& refUrl,
+    const std::vector<std::string>& customRules
+) {
+    std::vector<TrackMetadata> tracks;
+    if (body.empty()) return tracks;
+    try {
+        const auto j = json::parse(body);
+        if (!j.is_object() || !j.contains("feed") || !j["feed"].contains("entry")) return tracks;
+        const auto& arr = j["feed"]["entry"];
+        if (!arr.is_array()) return tracks;
+        int rank = 1;
+        for (const auto& item : arr) {
+            if (!item.is_object()) continue;
+            std::string title;
+            std::string artist;
+            std::string art;
+            if (item.contains("im:name") && item["im:name"].is_object()) {
+                title = cleanScrapedText(jsonStr(item["im:name"], "label"));
+            }
+            if (item.contains("im:artist") && item["im:artist"].is_object()) {
+                artist = cleanScrapedText(jsonStr(item["im:artist"], "label"));
+            }
+            if (item.contains("im:image") && item["im:image"].is_array() && !item["im:image"].empty()) {
+                art = jsonStr(item["im:image"].back(), "label");
+            }
+            if (title.empty()) continue;
+            tracks.push_back(makeWaveTrackEntry(
+                rank++,
+                region,
+                artist,
+                title,
+                chartLabel,
+                refUrl,
+                art,
+                0,
+                customRules
+            ));
+            if (tracks.size() >= 200) break;
+        }
+    } catch (...) {
+    }
+    return tracks;
+}
+
 std::vector<TrackMetadata> fetchWaveChartImpl(
     const std::string& regionIn,
     const std::vector<std::string>& customRules,
     std::string& outStatusInfo,
     bool english
 ) {
+    const bool isApple = (regionIn.rfind("apple_", 0) == 0);
+    if (isApple) {
+        std::string subRegion = "world";
+        std::string regionNameRu = "Apple Music — Мир";
+        std::string regionNameEn = "Apple Music — World";
+        std::string appleRefUrl = "https://music.apple.com/us/browse/top-charts";
+        const std::string chartLabel = "Apple Music Top 200";
+
+        if (regionIn == "apple_us") {
+            subRegion = "us";
+            regionNameRu = "Apple Music — Америка";
+            regionNameEn = "Apple Music — America";
+            appleRefUrl = "https://music.apple.com/us/charts";
+        } else if (regionIn == "apple_eu") {
+            subRegion = "eu";
+            regionNameRu = "Apple Music — Европа";
+            regionNameEn = "Apple Music — Europe";
+            appleRefUrl = "https://music.apple.com/de/charts";
+        } else if (regionIn == "apple_ru") {
+            subRegion = "ru";
+            regionNameRu = "Apple Music — Россия";
+            regionNameEn = "Apple Music — Russia";
+            appleRefUrl = "https://music.apple.com/ru/charts";
+        }
+
+        std::vector<TrackMetadata> tracks;
+        if (subRegion == "world") {
+            const HttpResponse wwRes = HttpClient::get("https://kworb.net/apple_songs/", 9000, "https://kworb.net/charts/");
+            if (wwRes.ok()) {
+                tracks = parseKworbChartHtml(wwRes.text(), regionIn, chartLabel, appleRefUrl, customRules);
+            }
+            if (tracks.empty()) {
+                const HttpResponse apRes = HttpClient::get("https://rss.marketingtools.apple.com/api/v2/us/music/most-played/50/songs.json", 7000, "https://www.apple.com/");
+                if (apRes.ok()) {
+                    tracks = parseAppleMarketingFeed(apRes.text(), regionIn, "Apple Music Top 50", appleRefUrl, customRules);
+                }
+            }
+        } else if (subRegion == "eu") {
+            const HttpResponse deRes = HttpClient::get("https://kworb.net/charts/apple_s/de.html", 8500, "https://kworb.net/charts/");
+            const HttpResponse frRes = HttpClient::get("https://kworb.net/charts/apple_s/fr.html", 8500, "https://kworb.net/charts/");
+            const auto deTracks = deRes.ok() ? parseKworbChartHtml(deRes.text(), regionIn, chartLabel, appleRefUrl, customRules) : std::vector<TrackMetadata>{};
+            const auto frTracks = frRes.ok() ? parseKworbChartHtml(frRes.text(), regionIn, chartLabel, appleRefUrl, customRules) : std::vector<TrackMetadata>{};
+
+            std::unordered_set<std::string> seen;
+            int rank = 1;
+            const size_t maxLen = std::max(deTracks.size(), frTracks.size());
+            for (size_t idx = 0; idx < maxLen && tracks.size() < 200; ++idx) {
+                if (idx < deTracks.size()) {
+                    auto t = deTracks[idx];
+                    const std::string k = foldForMatch(t.artist + "|" + t.title);
+                    if (seen.insert(k).second) {
+                        t.chartRank = rank++;
+                        tracks.push_back(std::move(t));
+                    }
+                }
+                if (idx < frTracks.size() && tracks.size() < 200) {
+                    auto t = frTracks[idx];
+                    const std::string k = foldForMatch(t.artist + "|" + t.title);
+                    if (seen.insert(k).second) {
+                        t.chartRank = rank++;
+                        tracks.push_back(std::move(t));
+                    }
+                }
+            }
+            if (tracks.empty()) {
+                const HttpResponse gbRes = HttpClient::get("https://rss.marketingtools.apple.com/api/v2/gb/music/most-played/50/songs.json", 7000, "https://www.apple.com/");
+                if (gbRes.ok()) {
+                    tracks = parseAppleMarketingFeed(gbRes.text(), regionIn, "Apple Music Top 50", appleRefUrl, customRules);
+                }
+            }
+            if (tracks.empty()) {
+                const HttpResponse itDe = HttpClient::get("https://itunes.apple.com/de/rss/topsongs/limit=100/json", 8000, "https://www.apple.com/");
+                if (itDe.ok()) {
+                    tracks = parseItunesRssFeed(itDe.text(), regionIn, "iTunes Europe Top", appleRefUrl, customRules);
+                }
+            }
+        } else {
+            const std::string kwUrl = (subRegion == "ru")
+                ? "https://kworb.net/charts/apple_s/ru.html"
+                : "https://kworb.net/charts/apple_s/us.html";
+            const HttpResponse kwRes = HttpClient::get(kwUrl, 9000, "https://kworb.net/charts/");
+            if (kwRes.ok()) {
+                tracks = parseKworbChartHtml(kwRes.text(), regionIn, chartLabel, appleRefUrl, customRules);
+            }
+            if (tracks.empty()) {
+                const std::string feedUrl = "https://rss.marketingtools.apple.com/api/v2/" + subRegion + "/music/most-played/50/songs.json";
+                const HttpResponse apRes = HttpClient::get(feedUrl, 7000, "https://www.apple.com/");
+                if (apRes.ok()) {
+                    tracks = parseAppleMarketingFeed(apRes.text(), regionIn, "Apple Music Top 50", appleRefUrl, customRules);
+                }
+            }
+            if (tracks.empty()) {
+                const std::string itUrl = "https://itunes.apple.com/" + subRegion + "/rss/topsongs/limit=100/json";
+                const HttpResponse itRes = HttpClient::get(itUrl, 8000, "https://www.apple.com/");
+                if (itRes.ok()) {
+                    tracks = parseItunesRssFeed(itRes.text(), regionIn, "iTunes Top Chart", appleRefUrl, customRules);
+                }
+            }
+        }
+
+        if (tracks.empty()) {
+            outStatusInfo = english
+                ? "Failed to load Apple Music chart"
+                : "Не удалось загрузить чарт Apple Music";
+        } else {
+            outStatusInfo = english
+                ? (regionNameEn + ": " + std::to_string(tracks.size()) + " tracks")
+                : (regionNameRu + ": треков " + std::to_string(tracks.size()));
+        }
+        return tracks;
+    }
+
     const std::string region = (regionIn == "ru" || regionIn == "us") ? regionIn : "world";
     const std::string shazamSlug = (region == "ru") ? "russia" : ((region == "us") ? "united-states" : "world");
     const std::string shazamRefUrl = "https://www.shazam.com/ru-ru/charts/top-200/" + shazamSlug;
-    const std::string regionNameRu = (region == "ru") ? "Россия" : ((region == "us") ? "США" : "Мир");
-    const std::string regionNameEn = (region == "ru") ? "Russia" : ((region == "us") ? "USA" : "World");
+    const std::string regionNameRu = (region == "ru") ? "Shazam — Россия" : ((region == "us") ? "Shazam — США" : "Shazam — Мир");
+    const std::string regionNameEn = (region == "ru") ? "Shazam — Russia" : ((region == "us") ? "Shazam — USA" : "Shazam — World");
     const std::string chartLabel = "Shazam Top 200";
 
     std::vector<TrackMetadata> tracks;
@@ -2820,6 +3498,11 @@ bool resolveFullVersionImpl(
 
     using SourceFetcherFn = SourceResult(*)(const std::string&, const std::vector<std::string>&);
     const std::vector<SourceFetcherFn> fetchers = {
+        searchLmusicKz,
+        searchMp3Bob,
+        searchPopularsMusic,
+        searchMp3Uk,
+        searchMuzrecord,
         searchHitmotop,
         searchNmuz,
         searchZaycevNet,
@@ -2828,6 +3511,9 @@ bool resolveFullVersionImpl(
         searchPesniCc,
         searchMuzofond,
         searchRuspublic,
+        searchMailRu,
+        searchMp3Party,
+        searchMp3Pm,
         searchSoundCloudFull,
         searchAudiusTracks
     };
@@ -2892,7 +3578,10 @@ bool resolveFullVersionImpl(
                         sc += 15;
                     }
 
-                    if (c.source == "hitmotop" || c.source == "nmuz" || c.source == "zaycev" || c.source == "muzmo") {
+                    if (c.source == "lmusic" || c.source == "mp3bob" || c.source == "popmus" ||
+                        c.source == "mp3uk" || c.source == "muzrecord" ||
+                        c.source == "hitmotop" || c.source == "nmuz" ||
+                        c.source == "zaycev" || c.source == "muzmo") {
                         sc += 8;
                     }
 
@@ -2915,12 +3604,29 @@ bool resolveFullVersionImpl(
 
     collectFromQuery(searchQuery, fetchers);
 
-    // Secondary query pass if no good candidate came back (e.g. punctuation or collaborator string mismatch)
+    // Secondary query passes for portals whose search indexes require shorter or single-field queries
     if (scored.empty() && !cancelled()) {
         std::string altQuery = trimCopy(track.artist + " " + track.title);
-        if (altQuery != searchQuery) {
-            collectFromQuery(altQuery, { searchHitmotop, searchNmuz, searchZaycevNet, searchMuzmo, searchSoundCloudFull });
+        if (altQuery != searchQuery && !altQuery.empty()) {
+            collectFromQuery(altQuery, {
+                searchLmusicKz, searchMp3Bob, searchPopularsMusic,
+                searchMp3Uk, searchMuzrecord, searchHitmotop,
+                searchNmuz, searchZaycevNet, searchMuzmo, searchSoundCloudFull
+            });
         }
+    }
+    if (scored.empty() && !cancelled() && cleanTitle.size() >= 3 && cleanTitle != searchQuery) {
+        collectFromQuery(cleanTitle, {
+            searchLmusicKz, searchMp3Bob, searchPopularsMusic,
+            searchMp3Uk, searchMuzrecord, searchHitmotop,
+            searchNmuz, searchZaycevNet, searchMuzmo, searchMuzofond, searchPesniCc
+        });
+    }
+    if (scored.empty() && !cancelled() && primaryArtist.size() >= 2 && primaryArtist != searchQuery && primaryArtist != cleanTitle) {
+        collectFromQuery(primaryArtist, {
+            searchLmusicKz, searchMp3Bob, searchPopularsMusic,
+            searchMp3Uk, searchMuzrecord, searchHitmotop, searchZaycevNet
+        });
     }
 
     if (scored.empty() || cancelled()) {
@@ -2933,6 +3639,7 @@ bool resolveFullVersionImpl(
     });
 
     std::unordered_set<std::string> checkedUrls;
+    std::unordered_map<std::string, size_t> probesPerSource;
     size_t probesDone = 0;
     for (const auto& cand : scored) {
         if (cancelled()) return false;
@@ -2940,7 +3647,9 @@ bool resolveFullVersionImpl(
 
         bool valid = !cand.requiresProbe;
         if (cand.requiresProbe) {
-            if (probesDone >= 8) break;
+            if (probesPerSource[cand.track.source] >= 3) continue;
+            if (probesDone >= 16) break;
+            ++probesPerSource[cand.track.source];
             ++probesDone;
             valid = HttpClient::checkAudioUrlValid(
                 cand.track.streamUrl,
@@ -2965,7 +3674,10 @@ bool resolveFullVersionImpl(
                 track.artworkUrl = cand.track.artworkUrl;
             }
             track.isFullTrack = true;
-            track.sourceLabel = "Shazam · " + (cand.sourceLabel.empty() ? cand.track.sourceLabel : cand.sourceLabel);
+            const std::string chartPrefix = (track.sourceLabel.find("Apple") != std::string::npos || track.sourceLabel.find("iTunes") != std::string::npos)
+                ? "Apple Music"
+                : "Shazam";
+            track.sourceLabel = chartPrefix + " · " + (cand.sourceLabel.empty() ? cand.track.sourceLabel : cand.sourceLabel);
 
             std::string extLower = track.format;
             std::transform(extLower.begin(), extLower.end(), extLower.begin(), [](unsigned char ch) {
@@ -3096,6 +3808,11 @@ void ParserEngine::searchTracksStreaming(
         fetchers = {
             searchAudiusTracks,
             searchSoundCloudFull,
+            searchLmusicKz,
+            searchMp3Bob,
+            searchPopularsMusic,
+            searchMp3Uk,
+            searchMuzrecord,
             searchZaycevNet,
             searchMuzritm,
             searchRuspublic,
@@ -4012,6 +4729,577 @@ bool ParserEngine::resolveFullVersionForTrack(
     const CancelCheckFn& isCancelled
 ) {
     return resolveFullVersionImpl(track, customRules, isCancelled);
+}
+
+namespace {
+
+std::vector<LyricLine> parseLrcSyncedLines(const std::string& lrcText) {
+    std::vector<LyricLine> out;
+    if (lrcText.empty()) return out;
+
+    static const std::regex tsRe(R"(\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\])");
+    std::istringstream ss(lrcText);
+    std::string rawLine;
+    while (std::getline(ss, rawLine)) {
+        if (!rawLine.empty() && rawLine.back() == '\r') rawLine.pop_back();
+
+        std::vector<double> stamps;
+        std::sregex_iterator it(rawLine.begin(), rawLine.end(), tsRe);
+        std::sregex_iterator end;
+        size_t lastEnd = 0;
+        for (; it != end; ++it) {
+            const auto& m = *it;
+            try {
+                const int mins = std::stoi(m[1].str());
+                const int secs = std::stoi(m[2].str());
+                double sub = 0.0;
+                if (m.size() > 3 && m[3].matched) {
+                    const std::string fracStr = m[3].str();
+                    const int fracVal = std::stoi(fracStr);
+                    if (fracStr.size() == 1) sub = fracVal / 10.0;
+                    else if (fracStr.size() == 2) sub = fracVal / 100.0;
+                    else sub = fracVal / 1000.0;
+                }
+                stamps.push_back(mins * 60.0 + secs + sub);
+            } catch (...) {
+            }
+            lastEnd = static_cast<size_t>(m.position() + m.length());
+        }
+        if (stamps.empty()) continue;
+
+        const std::string body = trimCopy(rawLine.substr(lastEnd));
+        if (body.empty()) continue;
+        for (double ts : stamps) {
+            LyricLine l;
+            l.timeSec = ts;
+            l.text = body;
+            out.push_back(std::move(l));
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const LyricLine& a, const LyricLine& b) {
+        return a.timeSec < b.timeSec;
+    });
+    return out;
+}
+
+std::vector<LyricLine> parsePlainLyricLines(const std::string& plainText) {
+    std::vector<LyricLine> out;
+    if (plainText.empty()) return out;
+
+    std::istringstream ss(plainText);
+    std::string line;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string clean = decodeHtmlEntities(trimCopy(line));
+        if (clean.empty()) continue;
+        LyricLine l;
+        l.timeSec = -1.0;
+        l.text = clean;
+        out.push_back(std::move(l));
+    }
+    return out;
+}
+
+std::string extractGeniusLyricsFromHtml(const std::string& html) {
+    if (html.empty()) return "";
+    std::string combined;
+    size_t pos = 0;
+
+    while (pos < html.size()) {
+        const size_t marker = findAsciiNoCase(html, "data-lyrics-container=\"true\"", pos);
+        const size_t markerSq = findAsciiNoCase(html, "data-lyrics-container='true'", pos);
+        size_t hit = std::min(marker, markerSq);
+        if (hit == std::string::npos) break;
+
+        size_t tagOpenEnd = html.find('>', hit);
+        if (tagOpenEnd == std::string::npos) break;
+        const size_t contentStart = tagOpenEnd + 1;
+
+        int depth = 1;
+        size_t cur = contentStart;
+        size_t blockEnd = std::string::npos;
+        while (cur < html.size() && depth > 0) {
+            const size_t nextLt = html.find('<', cur);
+            if (nextLt == std::string::npos) break;
+            if (findAsciiNoCase(html, "<div", nextLt) == nextLt) {
+                ++depth;
+                cur = nextLt + 4;
+            } else if (findAsciiNoCase(html, "</div", nextLt) == nextLt) {
+                --depth;
+                if (depth == 0) {
+                    blockEnd = nextLt;
+                    break;
+                }
+                cur = nextLt + 5;
+            } else {
+                cur = nextLt + 1;
+            }
+        }
+        if (blockEnd == std::string::npos || blockEnd <= contentStart) {
+            pos = contentStart;
+            continue;
+        }
+
+        std::string frag = html.substr(contentStart, blockEnd - contentStart);
+        // Strip inline editorial/header divs inside Lyrics__Container
+        static const std::regex headerDivRe(
+            R"re(<div[^>]*class\s*=\s*["'][^"']*(?:LyricsHeader|Contributors|SongBioPreview)[^"']*["'][^>]*>[\s\S]*?</div>)re",
+            std::regex_constants::icase
+        );
+        frag = std::regex_replace(frag, headerDivRe, "\n");
+        static const std::regex brRe(R"(<br\s*/?>)", std::regex_constants::icase);
+        frag = std::regex_replace(frag, brRe, "\n");
+        static const std::regex anyTagRe(R"(<[^>]+>)");
+        frag = std::regex_replace(frag, anyTagRe, "");
+        frag = decodeHtmlEntities(frag);
+
+        if (!frag.empty()) {
+            if (!combined.empty()) combined += "\n";
+            combined += frag;
+        }
+        pos = blockEnd + 6;
+    }
+    return combined;
+}
+
+bool matchTrackMetadataTokens(
+    const std::vector<std::string>& titleTokens,
+    const std::vector<std::string>& artistTokens,
+    const std::string& candTitle,
+    const std::string& candArtist
+) {
+    const std::string hay = foldForMatch(candArtist + " " + candTitle);
+    if (!titleTokens.empty()) {
+        size_t hits = 0;
+        for (const auto& tok : titleTokens) {
+            if (hay.find(tok) != std::string::npos) ++hits;
+        }
+        if (hits * 10 < titleTokens.size() * 6) return false;
+    }
+    if (!artistTokens.empty()) {
+        size_t aHits = 0;
+        for (const auto& tok : artistTokens) {
+            if (hay.find(tok) != std::string::npos) ++aHits;
+        }
+        if (aHits == 0) return false;
+    }
+    return true;
+}
+
+TrackLyricsResult fetchFromLrcLib(
+    const std::string& primaryArtist,
+    const std::string& cleanTitle,
+    int durationSec,
+    const std::vector<std::string>& titleTokens,
+    const std::vector<std::string>& artistTokens,
+    const CancelCheckFn& isCancelled
+) {
+    TrackLyricsResult res;
+    if (isCancelled && isCancelled()) return res;
+
+    auto extractFromItem = [&](const json& item, TrackLyricsResult& out) -> bool {
+        if (!item.is_object()) return false;
+        const bool isInst = item.contains("instrumental") && item["instrumental"].is_boolean() && item["instrumental"].get<bool>();
+        if (isInst) return false;
+
+        const std::string synced = jsonStr(item, "syncedLyrics");
+        const std::string plain = jsonStr(item, "plainLyrics");
+        if (!synced.empty()) {
+            auto lines = parseLrcSyncedLines(synced);
+            if (lines.size() >= 3) {
+                out.found = true;
+                out.hasTimestamps = true;
+                out.sourceLabel = "LRCLib (Sync)";
+                out.lines = std::move(lines);
+                return true;
+            }
+        }
+        if (!plain.empty()) {
+            auto lines = parsePlainLyricLines(plain);
+            if (lines.size() >= 3) {
+                out.found = true;
+                out.hasTimestamps = false;
+                out.sourceLabel = "LRCLib";
+                out.lines = std::move(lines);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 1. Exact endpoint /api/get
+    if (!primaryArtist.empty() && !cleanTitle.empty()) {
+        std::string getUrl =
+            "https://lrclib.net/api/get?artist_name=" + HttpClient::urlEncode(primaryArtist) +
+            "&track_name=" + HttpClient::urlEncode(cleanTitle);
+        if (durationSec > 10) {
+            getUrl += "&duration=" + std::to_string(durationSec);
+        }
+        const HttpResponse r = HttpClient::get(getUrl, 5500, "https://lrclib.net/");
+        if (r.ok()) {
+            try {
+                const auto j = json::parse(r.text());
+                if (extractFromItem(j, res) && res.hasTimestamps) {
+                    return res;
+                }
+            } catch (...) {
+            }
+        }
+    }
+    if (isCancelled && isCancelled()) return res;
+
+    // 2. Search endpoint /api/search
+    std::vector<std::string> searchUrls;
+    if (!primaryArtist.empty() && !cleanTitle.empty()) {
+        searchUrls.push_back(
+            "https://lrclib.net/api/search?track_name=" + HttpClient::urlEncode(cleanTitle) +
+            "&artist_name=" + HttpClient::urlEncode(primaryArtist)
+        );
+    }
+    searchUrls.push_back(
+        "https://lrclib.net/api/search?q=" + HttpClient::urlEncode(trimCopy(primaryArtist + " " + cleanTitle))
+    );
+
+    TrackLyricsResult bestPlain = res;
+    for (const auto& sUrl : searchUrls) {
+        if (isCancelled && isCancelled()) return res;
+        const HttpResponse sr = HttpClient::get(sUrl, 6000, "https://lrclib.net/");
+        if (!sr.ok()) continue;
+
+        try {
+            const auto arr = json::parse(sr.text());
+            if (!arr.is_array()) continue;
+
+            int bestScore = -1;
+            TrackLyricsResult bestSynced;
+            for (const auto& item : arr) {
+                if (!item.is_object()) continue;
+                const std::string candArtist = jsonStr(item, "artistName");
+                const std::string candTitle = jsonStr(item, "trackName");
+                if (!matchTrackMetadataTokens(titleTokens, artistTokens, candTitle, candArtist)) continue;
+
+                TrackLyricsResult cand;
+                if (!extractFromItem(item, cand)) continue;
+
+                int sc = cand.hasTimestamps ? 100 : 10;
+                const int d = jsonInt(item, "duration", 0);
+                if (durationSec > 10 && d > 10 && std::abs(d - durationSec) <= 8) sc += 25;
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    if (cand.hasTimestamps) bestSynced = std::move(cand);
+                    else if (!bestPlain.found) bestPlain = std::move(cand);
+                }
+            }
+            if (bestSynced.found) return bestSynced;
+        } catch (...) {
+        }
+    }
+    return bestPlain;
+}
+
+TrackLyricsResult fetchFromGenius(
+    const std::string& primaryArtist,
+    const std::string& cleanTitle,
+    const std::vector<std::string>& titleTokens,
+    const std::vector<std::string>& artistTokens,
+    const CancelCheckFn& isCancelled
+) {
+    TrackLyricsResult res;
+    if (isCancelled && isCancelled()) return res;
+
+    const std::string q = trimCopy(primaryArtist + " " + cleanTitle);
+    if (q.empty()) return res;
+
+    const HttpResponse searchRes = HttpClient::get(
+        "https://genius.com/api/search/multi?per_page=6&q=" + HttpClient::urlEncode(q),
+        6500,
+        "https://genius.com/"
+    );
+    if (!searchRes.ok()) return res;
+
+    struct GeniusCandidate {
+        std::string url;
+        int score = 0;
+    };
+    std::vector<GeniusCandidate> candidates;
+
+    try {
+        const auto root = json::parse(searchRes.text());
+        if (root.contains("response") && root["response"].is_object() &&
+            root["response"].contains("sections") && root["response"]["sections"].is_array()) {
+            for (const auto& sec : root["response"]["sections"]) {
+                if (!sec.is_object() || !sec.contains("hits") || !sec["hits"].is_array()) continue;
+                const std::string secType = jsonStr(sec, "type");
+                if (!secType.empty() && secType != "song" && secType != "top_hit") continue;
+
+                for (const auto& hit : sec["hits"]) {
+                    if (!hit.is_object() || !hit["result"].is_object()) continue;
+                    const auto& r = hit["result"];
+                    const std::string gUrl = jsonStr(r, "url");
+                    if (gUrl.rfind("https://genius.com/", 0) != 0) continue;
+
+                    const std::string gTitle = cleanScrapedText(jsonStr(r, "title"));
+                    std::string gArtist = cleanScrapedText(jsonStr(r, "artist_names"));
+                    if (gArtist.empty() && r.contains("primary_artist") && r["primary_artist"].is_object()) {
+                        gArtist = cleanScrapedText(jsonStr(r["primary_artist"], "name"));
+                    }
+                    if (!matchTrackMetadataTokens(titleTokens, artistTokens, gTitle, gArtist)) continue;
+
+                    const std::string lowUrl = foldForMatch(gUrl);
+                    int sc = (secType == "top_hit") ? 20 : 10;
+                    if (lowUrl.find("romaniz") != std::string::npos ||
+                        lowUrl.find("translat") != std::string::npos ||
+                        lowUrl.find("traduction") != std::string::npos) {
+                        sc -= 40;
+                    }
+                    candidates.push_back({ gUrl, sc });
+                    if (candidates.size() >= 3) break;
+                }
+            }
+        }
+    } catch (...) {
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const GeniusCandidate& a, const GeniusCandidate& b) {
+        return a.score > b.score;
+    });
+
+    for (const auto& cand : candidates) {
+        if (isCancelled && isCancelled()) return res;
+        const HttpResponse pageRes = HttpClient::get(cand.url, 7500, "https://genius.com/");
+        if (!pageRes.ok()) continue;
+
+        const std::string text = extractGeniusLyricsFromHtml(pageRes.text());
+        auto lines = parsePlainLyricLines(text);
+        if (lines.size() >= 3) {
+            res.found = true;
+            res.hasTimestamps = false;
+            res.sourceLabel = "Genius";
+            res.url = cand.url;
+            res.lines = std::move(lines);
+            return res;
+        }
+    }
+    return res;
+}
+
+TrackLyricsResult fetchFromLyricsOvh(
+    const std::string& primaryArtist,
+    const std::string& cleanTitle,
+    const CancelCheckFn& isCancelled
+) {
+    TrackLyricsResult res;
+    if (primaryArtist.empty() || cleanTitle.empty() || (isCancelled && isCancelled())) return res;
+
+    const std::string url =
+        "https://api.lyrics.ovh/v1/" +
+        HttpClient::urlEncode(primaryArtist) + "/" +
+        HttpClient::urlEncode(cleanTitle);
+    const HttpResponse r = HttpClient::get(url, 5500, "https://lyrics.ovh/");
+    if (!r.ok()) return res;
+
+    try {
+        const auto j = json::parse(r.text());
+        const std::string raw = jsonStr(j, "lyrics");
+        auto lines = parsePlainLyricLines(raw);
+        if (lines.size() >= 3) {
+            res.found = true;
+            res.hasTimestamps = false;
+            res.sourceLabel = "Lyrics.ovh";
+            res.lines = std::move(lines);
+        }
+    } catch (...) {
+    }
+    return res;
+}
+
+bool translateTextChunk(
+    const std::string& text,
+    const std::string& tl,
+    std::string& outTranslated
+) {
+    if (text.empty()) {
+        outTranslated.clear();
+        return true;
+    }
+    const std::string enc = HttpClient::urlEncode(text);
+
+    // 1. Primary: clients5.google.com/translate_a/t
+    {
+        const std::string url =
+            "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=" +
+            tl + "&q=" + enc;
+        const HttpResponse r = HttpClient::get(url, 8000, "https://translate.google.com/");
+        if (r.ok()) {
+            try {
+                const auto j = json::parse(r.text());
+                if (j.is_array() && !j.empty()) {
+                    std::string joined;
+                    for (const auto& item : j) {
+                        if (item.is_array() && !item.empty() && item[0].is_string()) {
+                            joined += item[0].get<std::string>();
+                        } else if (item.is_string()) {
+                            joined += item.get<std::string>();
+                        }
+                    }
+                    if (!joined.empty()) {
+                        outTranslated = std::move(joined);
+                        return true;
+                    }
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    // 2. Secondary fallback: translate.googleapis.com/translate_a/single
+    {
+        const std::string url =
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=" +
+            tl + "&dt=t&q=" + enc;
+        const HttpResponse r = HttpClient::get(url, 8000, "https://translate.google.com/");
+        if (r.ok()) {
+            try {
+                const auto j = json::parse(r.text());
+                if (j.is_array() && !j.empty() && j[0].is_array()) {
+                    std::string joined;
+                    for (const auto& seg : j[0]) {
+                        if (seg.is_array() && !seg.empty() && seg[0].is_string()) {
+                            joined += seg[0].get<std::string>();
+                        }
+                    }
+                    if (!joined.empty()) {
+                        outTranslated = std::move(joined);
+                        return true;
+                    }
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    return false;
+}
+
+} // namespace
+
+TrackLyricsResult ParserEngine::fetchTrackLyrics(
+    const std::string& artist,
+    const std::string& title,
+    int durationSec,
+    const CancelCheckFn& isCancelled
+) {
+    TrackLyricsResult result;
+    auto cancelled = [&]() -> bool {
+        return isCancelled && isCancelled();
+    };
+    if (cancelled()) return result;
+
+    std::string cleanTitle = cleanWaveTrackTitleForSearch(title);
+    std::string primaryArtist = extractPrimaryArtistForSearch(artist);
+    if (foldForMatch(primaryArtist) == "unknown" || foldForMatch(primaryArtist) == "unknown artist" ||
+        foldForMatch(primaryArtist) == "web source" || foldForMatch(primaryArtist) == "various artists") {
+        primaryArtist.clear();
+    }
+    if (cleanTitle.empty()) return result;
+
+    const auto titleTokens = tokenizeQuery(cleanTitle);
+    const auto artistTokens = tokenizeQuery(primaryArtist);
+
+    auto fLrc = std::async(std::launch::async, [&]() {
+        return fetchFromLrcLib(primaryArtist, cleanTitle, durationSec, titleTokens, artistTokens, isCancelled);
+    });
+    auto fGenius = std::async(std::launch::async, [&]() {
+        return fetchFromGenius(primaryArtist, cleanTitle, titleTokens, artistTokens, isCancelled);
+    });
+
+    TrackLyricsResult lrcRes = fLrc.get();
+    TrackLyricsResult genRes = fGenius.get();
+
+    if (cancelled()) return result;
+
+    if (lrcRes.found && lrcRes.hasTimestamps) {
+        if (genRes.found && !genRes.url.empty()) {
+            lrcRes.url = genRes.url;
+        }
+        return lrcRes;
+    }
+    if (genRes.found) {
+        return genRes;
+    }
+    if (lrcRes.found) {
+        return lrcRes;
+    }
+
+    return fetchFromLyricsOvh(primaryArtist, cleanTitle, isCancelled);
+}
+
+bool ParserEngine::translateLyricsLines(
+    const std::vector<std::string>& sourceLines,
+    const std::string& targetLang,
+    std::vector<std::string>& outTranslated,
+    const CancelCheckFn& isCancelled
+) {
+    outTranslated.assign(sourceLines.size(), "");
+    if (sourceLines.empty()) return false;
+
+    const std::string tl = (targetLang == "en" || targetLang == "EN") ? "en" : "ru";
+    bool anyOk = false;
+
+    constexpr size_t kBatchSize = 14;
+    for (size_t start = 0; start < sourceLines.size(); start += kBatchSize) {
+        if (isCancelled && isCancelled()) return false;
+        const size_t end = std::min(sourceLines.size(), start + kBatchSize);
+
+        std::vector<size_t> activeIdx;
+        std::string payload;
+        for (size_t i = start; i < end; ++i) {
+            std::string clean = trimCopy(sourceLines[i]);
+            for (char& ch : clean) {
+                if (ch == '\r' || ch == '\n') ch = ' ';
+            }
+            if (clean.empty()) continue;
+            // Preserve Genius section markers like [Chorus] as-is or translate them inside batch cleanly
+            if (!payload.empty()) payload += "\n";
+            payload += clean;
+            activeIdx.push_back(i);
+        }
+        if (activeIdx.empty()) continue;
+
+        std::string translatedChunk;
+        bool ok = translateTextChunk(payload, tl, translatedChunk);
+        std::vector<std::string> splitLines;
+        if (ok) {
+            std::istringstream iss(translatedChunk);
+            std::string part;
+            while (std::getline(iss, part)) {
+                if (!part.empty() && part.back() == '\r') part.pop_back();
+                splitLines.push_back(trimCopy(part));
+            }
+        }
+
+        if (ok && splitLines.size() == activeIdx.size()) {
+            for (size_t k = 0; k < activeIdx.size(); ++k) {
+                outTranslated[activeIdx[k]] = splitLines[k];
+                if (!splitLines[k].empty()) anyOk = true;
+            }
+        } else {
+            // Fallback per-line translation for this small batch so line mapping never drifts
+            for (size_t idx : activeIdx) {
+                if (isCancelled && isCancelled()) return false;
+                std::string singleOut;
+                if (translateTextChunk(trimCopy(sourceLines[idx]), tl, singleOut) && !singleOut.empty()) {
+                    outTranslated[idx] = trimCopy(singleOut);
+                    anyOk = true;
+                } else {
+                    outTranslated[idx] = sourceLines[idx];
+                }
+            }
+        }
+    }
+
+    return anyOk;
 }
 
 } // namespace muzeon

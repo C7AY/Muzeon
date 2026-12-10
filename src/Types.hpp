@@ -88,4 +88,18 @@ struct LyricsCandidate {
     std::string searchQuery;
 };
 
+struct LyricLine {
+    double timeSec = -1.0; // >= 0 for synced LRC timestamps, < 0 for plain text
+    std::string text;
+    std::string translatedText;
+};
+
+struct TrackLyricsResult {
+    bool found = false;
+    bool hasTimestamps = false;
+    std::string sourceLabel;
+    std::string url;
+    std::vector<LyricLine> lines;
+};
+
 } // namespace muzeon

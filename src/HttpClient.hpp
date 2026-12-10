@@ -40,6 +40,13 @@ public:
         const std::vector<std::string>& extraHeaders = {},
         int timeoutMs = 15000
     );
+    static HttpResponse postForm(
+        const std::string& url,
+        const std::string& formBody,
+        const std::vector<std::string>& extraHeaders = {},
+        int timeoutMs = 12000,
+        const std::string& referer = ""
+    );
     static bool checkAudioUrlValid(
         const std::string& url,
         int timeoutMs = 3000,

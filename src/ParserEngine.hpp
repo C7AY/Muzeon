@@ -80,6 +80,20 @@ public:
         const std::vector<std::string>& customRules,
         const CancelCheckFn& isCancelled = nullptr
     );
+
+    static TrackLyricsResult fetchTrackLyrics(
+        const std::string& artist,
+        const std::string& title,
+        int durationSec = 0,
+        const CancelCheckFn& isCancelled = nullptr
+    );
+
+    static bool translateLyricsLines(
+        const std::vector<std::string>& sourceLines,
+        const std::string& targetLang,
+        std::vector<std::string>& outTranslated,
+        const CancelCheckFn& isCancelled = nullptr
+    );
 };
 
 } // namespace muzeon

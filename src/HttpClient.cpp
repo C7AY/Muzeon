@@ -481,6 +481,18 @@ HttpResponse HttpClient::postJson(
     return executeRequest(url, L"POST", jsonBody, headers, timeoutMs, "", "", true);
 }
 
+HttpResponse HttpClient::postForm(
+    const std::string& url,
+    const std::string& formBody,
+    const std::vector<std::string>& extraHeaders,
+    int timeoutMs,
+    const std::string& referer
+) {
+    std::vector<std::string> headers = extraHeaders;
+    headers.push_back("Content-Type: application/x-www-form-urlencoded");
+    return executeRequest(url, L"POST", formBody, headers, timeoutMs, referer, "", true);
+}
+
 bool HttpClient::checkAudioUrlValid(const std::string& url, int timeoutMs, const std::string& referer, const std::string& cookie) {
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
         return false;

@@ -62,6 +62,45 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 
 namespace {
 
+constexpr int kMinWindowWidth = 940;
+constexpr int kMinWindowHeight = 640;
+
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
+
+constexpr int kHotkeyMediaPlayPause = 1001;
+constexpr int kHotkeyMediaNext = 1002;
+constexpr int kHotkeyMediaPrev = 1003;
+constexpr int kHotkeyMediaStop = 1004;
+
+enum MediaCmd {
+    kMediaCmdNone = 0,
+    kMediaCmdPlayPause = 1,
+    kMediaCmdNext = 2,
+    kMediaCmdPrev = 3,
+    kMediaCmdPlay = 4,
+    kMediaCmdPause = 5,
+    kMediaCmdStop = 6
+};
+
+std::mutex g_mediaCmdMutex;
+std::vector<int> g_mediaCmdQueue;
+int g_lastMediaCmd = 0;
+ULONGLONG g_lastMediaCmdTick = 0;
+
+void EnqueueMediaCommand(int cmd) {
+    if (cmd == kMediaCmdNone) return;
+    const ULONGLONG nowTick = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_mediaCmdMutex);
+    if (cmd == g_lastMediaCmd && (nowTick - g_lastMediaCmdTick) < 60ULL) {
+        return;
+    }
+    g_lastMediaCmd = cmd;
+    g_lastMediaCmdTick = nowTick;
+    g_mediaCmdQueue.push_back(cmd);
+}
+
 ID3D11Device* g_pd3dDevice = nullptr;
 ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
 IDXGISwapChain* g_pSwapChain = nullptr;
@@ -123,38 +162,118 @@ void CleanupDeviceD3D() {
     if (g_pd3dDevice) { g_pd3dDevice->Release(); g_pd3dDevice = nullptr; }
 }
 
-ID3D11ShaderResourceView* CreateTextureFromMemory(const uint8_t* bytes, size_t size) {
+std::vector<uint8_t> DownsampleRgbaAreaBox(const uint8_t* src, int sw, int sh, int dw, int dh) {
+    std::vector<uint8_t> out(static_cast<size_t>(dw * dh) * 4u, 0);
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return out;
+
+    for (int dy = 0; dy < dh; ++dy) {
+        const double y0 = (static_cast<double>(dy) * sh) / dh;
+        const double y1 = (static_cast<double>(dy + 1) * sh) / dh;
+        const int iy0 = std::max(0, static_cast<int>(std::floor(y0)));
+        const int iy1 = std::min(sh, static_cast<int>(std::ceil(y1)));
+
+        for (int dx = 0; dx < dw; ++dx) {
+            const double x0 = (static_cast<double>(dx) * sw) / dw;
+            const double x1 = (static_cast<double>(dx + 1) * sw) / dw;
+            const int ix0 = std::max(0, static_cast<int>(std::floor(x0)));
+            const int ix1 = std::min(sw, static_cast<int>(std::ceil(x1)));
+
+            double r = 0.0, g = 0.0, b = 0.0, a = 0.0, totalW = 0.0;
+            for (int sy = iy0; sy < iy1; ++sy) {
+                const double wy = std::min(y1, static_cast<double>(sy + 1)) - std::max(y0, static_cast<double>(sy));
+                if (wy <= 0.0) continue;
+                for (int sx = ix0; sx < ix1; ++sx) {
+                    const double wx = std::min(x1, static_cast<double>(sx + 1)) - std::max(x0, static_cast<double>(sx));
+                    if (wx <= 0.0) continue;
+                    const double w = wx * wy;
+                    const size_t sIdx = static_cast<size_t>(sy * sw + sx) * 4u;
+                    const double sa = (src[sIdx + 3] / 255.0) * w;
+                    r += src[sIdx + 0] * sa;
+                    g += src[sIdx + 1] * sa;
+                    b += src[sIdx + 2] * sa;
+                    a += sa;
+                    totalW += w;
+                }
+            }
+
+            const size_t dIdx = static_cast<size_t>(dy * dw + dx) * 4u;
+            if (a > 1e-6 && totalW > 1e-9) {
+                out[dIdx + 0] = static_cast<uint8_t>(std::clamp(std::lround(r / a), 0L, 255L));
+                out[dIdx + 1] = static_cast<uint8_t>(std::clamp(std::lround(g / a), 0L, 255L));
+                out[dIdx + 2] = static_cast<uint8_t>(std::clamp(std::lround(b / a), 0L, 255L));
+                out[dIdx + 3] = static_cast<uint8_t>(std::clamp(std::lround((a / totalW) * 255.0), 0L, 255L));
+            }
+        }
+    }
+    return out;
+}
+
+ID3D11ShaderResourceView* CreateTextureFromMemory(const uint8_t* bytes, size_t size, int targetSize = 0) {
     if (!g_pd3dDevice || !bytes || size == 0) return nullptr;
     int w = 0, h = 0, channels = 0;
     unsigned char* pixels = stbi_load_from_memory(bytes, static_cast<int>(size), &w, &h, &channels, 4);
-    if (!pixels) return nullptr;
+    if (!pixels || w <= 0 || h <= 0) {
+        if (pixels) stbi_image_free(pixels);
+        return nullptr;
+    }
+
+    int baseW = w;
+    int baseH = h;
+    std::vector<uint8_t> basePixels;
+    if (targetSize > 0 && (w != targetSize || h != targetSize)) {
+        basePixels = DownsampleRgbaAreaBox(pixels, w, h, targetSize, targetSize);
+        baseW = targetSize;
+        baseH = targetSize;
+    } else {
+        basePixels.assign(pixels, pixels + static_cast<size_t>(w * h) * 4u);
+    }
+    stbi_image_free(pixels);
+
+    std::vector<std::vector<uint8_t>> mips;
+    std::vector<int> mipWidths;
+    mips.push_back(std::move(basePixels));
+    mipWidths.push_back(baseW);
+
+    int cw = baseW;
+    int ch = baseH;
+    while (cw > 1 || ch > 1) {
+        const int nw = std::max(1, cw / 2);
+        const int nh = std::max(1, ch / 2);
+        std::vector<uint8_t> nextMip = DownsampleRgbaAreaBox(mips.back().data(), cw, ch, nw, nh);
+        mips.push_back(std::move(nextMip));
+        mipWidths.push_back(nw);
+        cw = nw;
+        ch = nh;
+    }
 
     D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = static_cast<UINT>(w);
-    desc.Height = static_cast<UINT>(h);
-    desc.MipLevels = 1;
+    desc.Width = static_cast<UINT>(baseW);
+    desc.Height = static_cast<UINT>(baseH);
+    desc.MipLevels = static_cast<UINT>(mips.size());
     desc.ArraySize = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    D3D11_SUBRESOURCE_DATA subResource{};
-    subResource.pSysMem = pixels;
-    subResource.SysMemPitch = static_cast<UINT>(w * 4);
+    std::vector<D3D11_SUBRESOURCE_DATA> subResources(mips.size());
+    for (size_t i = 0; i < mips.size(); ++i) {
+        subResources[i].pSysMem = mips[i].data();
+        subResources[i].SysMemPitch = static_cast<UINT>(mipWidths[i] * 4);
+    }
 
     ID3D11Texture2D* pTexture = nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
-    if (SUCCEEDED(g_pd3dDevice->CreateTexture2D(&desc, &subResource, &pTexture)) && pTexture) {
+    if (SUCCEEDED(g_pd3dDevice->CreateTexture2D(&desc, subResources.data(), &pTexture)) && pTexture) {
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0;
         srvDesc.Texture2D.MipLevels = desc.MipLevels;
         g_pd3dDevice->CreateShaderResourceView(pTexture, &srvDesc, &srv);
         pTexture->Release();
     }
 
-    stbi_image_free(pixels);
     return srv;
 }
 
@@ -348,6 +467,52 @@ std::wstring PickFolderDialog(HWND owner, const wchar_t* title = L"Выбери�
     return chosen;
 }
 
+std::wstring PickSaveTextFileDialog(
+    HWND owner,
+    const std::wstring& defaultDir,
+    const std::wstring& defaultFilename,
+    const wchar_t* title,
+    bool isEnglish
+) {
+    std::wstring chosen;
+    IFileSaveDialog* pDialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pDialog))) && pDialog) {
+        DWORD opts = 0;
+        if (SUCCEEDED(pDialog->GetOptions(&opts))) {
+            pDialog->SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        const COMDLG_FILTERSPEC filters[] = {
+            { isEnglish ? L"Text files (*.txt)" : L"Текстовые файлы (*.txt)", L"*.txt" },
+            { isEnglish ? L"All files (*.*)" : L"Все файлы (*.*)", L"*.*" }
+        };
+        pDialog->SetFileTypes(2, filters);
+        pDialog->SetFileTypeIndex(1);
+        pDialog->SetDefaultExtension(L"txt");
+        if (title) pDialog->SetTitle(title);
+        if (!defaultFilename.empty()) pDialog->SetFileName(defaultFilename.c_str());
+        if (!defaultDir.empty()) {
+            IShellItem* pFolder = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(defaultDir.c_str(), nullptr, IID_PPV_ARGS(&pFolder))) && pFolder) {
+                pDialog->SetFolder(pFolder);
+                pFolder->Release();
+            }
+        }
+        if (SUCCEEDED(pDialog->Show(owner))) {
+            IShellItem* pItem = nullptr;
+            if (SUCCEEDED(pDialog->GetResult(&pItem)) && pItem) {
+                PWSTR pathPtr = nullptr;
+                if (SUCCEEDED(pItem->GetDisplayName(SIGDN_FILESYSPATH, &pathPtr)) && pathPtr) {
+                    chosen = pathPtr;
+                    CoTaskMemFree(pathPtr);
+                }
+                pItem->Release();
+            }
+        }
+        pDialog->Release();
+    }
+    return chosen;
+}
+
 std::string GetLowerExtension(const fs::path& p) {
     std::string ext = WideToUtf8(p.extension().wstring());
     for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -402,7 +567,7 @@ bool IsStrangeFilename(const std::string& filename) {
             ++hexOrSepCount;
             lowerAscii.push_back(static_cast<char>(ch));
         } else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
-            const char lc = static_cast<char>(std::tolower(ch));
+            const char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             ++letterCount;
             ++alnumCount;
             lowerAscii.push_back(lc);
@@ -636,10 +801,68 @@ std::string EllipsizeUtf8ToWidth(const std::string& raw, float maxWidth) {
 }
 
 LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_HOTKEY:
+        switch (static_cast<int>(wParam)) {
+        case kHotkeyMediaPlayPause: EnqueueMediaCommand(kMediaCmdPlayPause); return 0;
+        case kHotkeyMediaNext:      EnqueueMediaCommand(kMediaCmdNext);      return 0;
+        case kHotkeyMediaPrev:      EnqueueMediaCommand(kMediaCmdPrev);      return 0;
+        case kHotkeyMediaStop:      EnqueueMediaCommand(kMediaCmdStop);      return 0;
+        default: break;
+        }
+        break;
+    case WM_APPCOMMAND:
+        switch (GET_APPCOMMAND_LPARAM(lParam)) {
+        case APPCOMMAND_MEDIA_PLAY_PAUSE:    EnqueueMediaCommand(kMediaCmdPlayPause); return TRUE;
+        case APPCOMMAND_MEDIA_PLAY:          EnqueueMediaCommand(kMediaCmdPlay);      return TRUE;
+        case APPCOMMAND_MEDIA_PAUSE:         EnqueueMediaCommand(kMediaCmdPause);     return TRUE;
+        case APPCOMMAND_MEDIA_NEXTTRACK:     EnqueueMediaCommand(kMediaCmdNext);      return TRUE;
+        case APPCOMMAND_MEDIA_PREVIOUSTRACK: EnqueueMediaCommand(kMediaCmdPrev);      return TRUE;
+        case APPCOMMAND_MEDIA_STOP:          EnqueueMediaCommand(kMediaCmdStop);      return TRUE;
+        default: break;
+        }
+        break;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        if ((lParam & (1LL << 30)) == 0) {
+            switch (wParam) {
+            case VK_MEDIA_PLAY_PAUSE: EnqueueMediaCommand(kMediaCmdPlayPause); return 0;
+            case VK_MEDIA_NEXT_TRACK: EnqueueMediaCommand(kMediaCmdNext);      return 0;
+            case VK_MEDIA_PREV_TRACK: EnqueueMediaCommand(kMediaCmdPrev);      return 0;
+            case VK_MEDIA_STOP:       EnqueueMediaCommand(kMediaCmdStop);      return 0;
+            default: break;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) {
         return TRUE;
     }
     switch (msg) {
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        if (mmi) {
+            int minW = kMinWindowWidth;
+            int minH = kMinWindowHeight;
+            HMONITOR mon = hWnd ? MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+            if (mon) {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(mon, &mi)) {
+                    const int workW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+                    const int workH = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+                    if (workW > 480) minW = std::min(minW, workW);
+                    if (workH > 360) minH = std::min(minH, workH);
+                }
+            }
+            mmi->ptMinTrackSize.x = minW;
+            mmi->ptMinTrackSize.y = minH;
+        }
+        return 0;
+    }
     case WM_SIZE:
         if (g_pd3dDevice && wParam != SIZE_MINIMIZED) {
             CleanupRenderTarget();
@@ -730,7 +953,7 @@ struct AppState {
     std::vector<FolderSanitizeEntry> sanFiles;
     std::string sanOutputDirUtf8;
 
-    int waveRegionIdx = 0; // 0=World, 1=Russia, 2=USA
+    int waveRegionIdx = 0; // 0..2=Shazam (World, Russia, USA), 3..6=Apple Music (World, America, Europe, Russia)
     std::atomic<bool> isWaveBusy{ false };
     std::atomic<bool> isWaveBatchResolving{ false };
     std::atomic<uint64_t> waveGenSeq{ 0 };
@@ -760,8 +983,45 @@ struct AppState {
     bool hasPendingCover = false;
     muzeon::TrackMetadata pendingWavePlayTrack;
     bool hasPendingWavePlay = false;
+    int pendingWaveSkipDelta = 0;
+    int pendingWaveSkipBudget = 0;
+    std::string lastAutoSkippedWaveId;
+    std::string desiredWavePlayId;
+    int desiredWavePlayDir = 1;
+    int desiredWavePlayBudget = 12;
+
+    muzeon::TrackLyricsResult currentLyrics;
+    int lyricsStatus = 0; // 0=idle, 1=loading, 2=found, -1=not found
+    std::string lyricsTrackKey;
+    std::atomic<uint64_t> lyricsSeq{ 0 };
+    bool showLyricsPanel = false;
+    bool lyricsExpanded = false;
+    bool lyricsShowTranslation = false;
+    int lyricsTransLangIdx = 0; // 0=Russian, 1=English
+    int lyricsTranslatedLangIdx = -1;
+    bool lyricsTranslating = false;
+    bool lyricsAutoScroll = true;
+    int lastActiveLyricIdx = -1;
+    std::vector<float> lyricsLineGlow;
+    float lyricsSmoothScrollY = -1.0f;
+    double lyricsManualScrollUntil = 0.0;
+
+    ImFont* fontHeading = nullptr;
+    ImFont* fontLyrics = nullptr;
+    ImFont* fontLyricsBig = nullptr;
+
     bool isSeeking = false;
     float seekPreviewSec = 0.0f;
+
+    int winX = CW_USEDEFAULT;
+    int winY = CW_USEDEFAULT;
+    int winW = 1380;
+    int winH = 860;
+    bool winMaximized = false;
+    float savedVolume = 0.85f;
+    bool savedMuted = false;
+    bool dirtyPersistSettings = false;
+    double lastSettingsSaveTime = 0.0;
 
     muzeon::AudioPlayer player;
     muzeon::WebBrowserHost browser;
@@ -1053,6 +1313,27 @@ bool CenteredButton(const char* label, const ImVec2& sizeArg = ImVec2(0.0f, 0.0f
     return clicked;
 }
 
+float CalcCenteredButtonWidth(const char* label) {
+    const char* hashPos = std::strstr(label, "##");
+    const std::string visibleText = hashPos ? std::string(label, hashPos) : std::string(label);
+    if (visibleText.empty()) return 38.0f;
+    return ImGui::CalcTextSize(visibleText.c_str(), nullptr, false).x + 28.0f;
+}
+
+float CurrentWindowRightEdgeScreenX() {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float sb = (ImGui::GetScrollMaxY() > 0.0f) ? st.ScrollbarSize : 0.0f;
+    return ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - st.WindowPadding.x - sb;
+}
+
+void WrapSameLine(float nextItemW) {
+    const float prevRight = ImGui::GetItemRectMax().x;
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    if (prevRight + spacing + nextItemW <= CurrentWindowRightEdgeScreenX() + 1.0f) {
+        ImGui::SameLine();
+    }
+}
+
 void DrawSortToggleButton(AppState& state) {
     const bool en = state.isEnglish;
     if (state.showTableFilter) PushAccentButtonColors();
@@ -1071,10 +1352,13 @@ void DrawSortToggleButton(AppState& state) {
 void DrawSortFilterBar(AppState& state, size_t shownCount, size_t totalCount, bool allowSortDropdown = true) {
     if (!state.showTableFilter) return;
     const bool en = state.isEnglish;
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float filterW = std::clamp(avail - 16.0f, 150.0f, 320.0f);
 
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%s", T(en, "Фильтр в таблице:", "Table filter:"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(320.0f);
+    WrapSameLine(filterW);
+    ImGui::SetNextItemWidth(filterW);
     ImGui::InputTextWithHint(
         "##table_filter_input",
         T(en, "Введите слово (исполнитель, название, формат, источник)...",
@@ -1084,7 +1368,7 @@ void DrawSortFilterBar(AppState& state, size_t shownCount, size_t totalCount, bo
     );
 
     if (allowSortDropdown) {
-        ImGui::SameLine();
+        WrapSameLine(178.0f);
         ImGui::SetNextItemWidth(178.0f);
         const char* sortItemsRu[] = {
             "Без сортировки",
@@ -1107,7 +1391,7 @@ void DrawSortFilterBar(AppState& state, size_t shownCount, size_t totalCount, bo
         StyledCombo("##table_sort_combo", &state.tableSortMode, en ? sortItemsEn : sortItemsRu, 7, state.isDarkTheme);
     }
 
-    ImGui::SameLine();
+    WrapSameLine(82.0f);
     PushSecondaryButtonColors(state.isDarkTheme);
     if (CenteredButton(T(en, "Сброс##clear_table_filter", "Reset##clear_table_filter"), ImVec2(82.0f, 38.0f))) {
         state.tableFilterBuf[0] = '\0';
@@ -1115,7 +1399,8 @@ void DrawSortFilterBar(AppState& state, size_t shownCount, size_t totalCount, bo
     }
     ImGui::PopStyleColor(4);
 
-    ImGui::SameLine();
+    WrapSameLine(140.0f);
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled(T(en, "Показано: %zu из %zu", "Shown: %zu of %zu"), shownCount, totalCount);
 }
 
@@ -1309,56 +1594,138 @@ void DrawHeartIcon(ImDrawList* dl, ImVec2 c, float r, bool filled, ImU32 color) 
     }
 }
 
+void DrawCrispSegment(ImDrawList* dl, ImVec2 a, ImVec2 b, float thickness, ImU32 color) {
+    const float dx = b.x - a.x;
+    const float dy = b.y - a.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.001f) return;
+    constexpr float kHalfPi = 1.57079632f;
+    const float r = thickness * 0.5f;
+    const float theta = std::atan2(dy, dx);
+    // Trace perimeter clockwise in screen coordinates (Y-down) so Dear ImGui AA fringes point outward
+    dl->PathClear();
+    dl->PathArcTo(a, r, theta + kHalfPi, theta + 3.0f * kHalfPi, 8);
+    dl->PathArcTo(b, r, theta - kHalfPi, theta + kHalfPi, 8);
+    dl->PathFillConvex(color);
+}
+
 void DrawGearIcon(ImDrawList* dl, ImVec2 c, float outerR, ImU32 color, ImU32 holeColor) {
     constexpr float kPi = 3.14159265f;
     constexpr int kTeeth = 8;
-    const float innerR = outerR * 0.68f;
-    const float bodyR = outerR * 0.72f;
-    const float holeR = outerR * 0.29f;
-    const float halfBaseAngle = 0.21f;
-    const float halfTipAngle = 0.13f;
+    const ImVec2 sc(std::round(c.x), std::round(c.y));
+    const float rOut = outerR * 1.06f;
+    const float innerR = rOut * 0.68f;
+    const float bodyR = rOut * 0.72f;
+    const float holeR = rOut * 0.30f;
+    const float halfBaseAngle = 0.22f;
+    const float halfTipAngle = 0.14f;
 
     for (int i = 0; i < kTeeth; ++i) {
         const float a = (2.0f * kPi * static_cast<float>(i)) / static_cast<float>(kTeeth);
-        const ImVec2 p0(c.x + std::cos(a - halfBaseAngle) * innerR, c.y + std::sin(a - halfBaseAngle) * innerR);
-        const ImVec2 p1(c.x + std::cos(a - halfTipAngle) * outerR, c.y + std::sin(a - halfTipAngle) * outerR);
-        const ImVec2 p2(c.x + std::cos(a + halfTipAngle) * outerR, c.y + std::sin(a + halfTipAngle) * outerR);
-        const ImVec2 p3(c.x + std::cos(a + halfBaseAngle) * innerR, c.y + std::sin(a + halfBaseAngle) * innerR);
+        const ImVec2 p0(sc.x + std::cos(a - halfBaseAngle) * innerR, sc.y + std::sin(a - halfBaseAngle) * innerR);
+        const ImVec2 p1(sc.x + std::cos(a - halfTipAngle) * rOut, sc.y + std::sin(a - halfTipAngle) * rOut);
+        const ImVec2 p2(sc.x + std::cos(a + halfTipAngle) * rOut, sc.y + std::sin(a + halfTipAngle) * rOut);
+        const ImVec2 p3(sc.x + std::cos(a + halfBaseAngle) * innerR, sc.y + std::sin(a + halfBaseAngle) * innerR);
         dl->AddQuadFilled(p0, p1, p2, p3, color);
     }
-    dl->AddCircleFilled(c, bodyR, color, 28);
-    dl->AddCircleFilled(c, holeR, holeColor, 20);
+    dl->AddCircleFilled(sc, bodyR, color, 36);
+    dl->AddCircleFilled(sc, holeR, holeColor, 28);
 }
 
 void DrawRepeatIcon(ImDrawList* dl, ImVec2 c, ImU32 color) {
-    const float w = 7.5f;
-    const float h = 4.6f;
+    const ImVec2 sc(std::round(c.x), std::round(c.y));
+    const float w = 8.0f;
+    const float h = 4.8f;
+    const float r = 2.6f;
     const float t = 1.9f;
-    const ImVec2 topPts[3] = {
-        ImVec2(c.x - w, c.y - 0.5f),
-        ImVec2(c.x - w, c.y - h),
-        ImVec2(c.x + w - 2.0f, c.y - h)
-    };
-    dl->AddPolyline(topPts, 3, color, 0, t);
+
+    dl->PathClear();
+    dl->PathLineTo(ImVec2(sc.x - w, sc.y - 0.3f));
+    dl->PathArcTo(ImVec2(sc.x - w + r, sc.y - h + r), r, 3.14159265f, 4.71238898f, 8);
+    dl->PathLineTo(ImVec2(sc.x + w - 2.5f, sc.y - h));
+    dl->PathStroke(color, 0, t);
     dl->AddTriangleFilled(
-        ImVec2(c.x + w - 3.5f, c.y - h - 3.5f),
-        ImVec2(c.x + w + 1.5f, c.y - h),
-        ImVec2(c.x + w - 3.5f, c.y - h + 3.5f),
+        ImVec2(sc.x + w - 3.6f, sc.y - h - 3.6f),
+        ImVec2(sc.x + w + 1.8f, sc.y - h),
+        ImVec2(sc.x + w - 3.6f, sc.y - h + 3.6f),
         color
     );
 
-    const ImVec2 botPts[3] = {
-        ImVec2(c.x + w, c.y + 0.5f),
-        ImVec2(c.x + w, c.y + h),
-        ImVec2(c.x - w + 2.0f, c.y + h)
-    };
-    dl->AddPolyline(botPts, 3, color, 0, t);
+    dl->PathClear();
+    dl->PathLineTo(ImVec2(sc.x + w, sc.y + 0.3f));
+    dl->PathArcTo(ImVec2(sc.x + w - r, sc.y + h - r), r, 0.0f, 1.57079632f, 8);
+    dl->PathLineTo(ImVec2(sc.x - w + 2.5f, sc.y + h));
+    dl->PathStroke(color, 0, t);
     dl->AddTriangleFilled(
-        ImVec2(c.x - w + 3.5f, c.y + h - 3.5f),
-        ImVec2(c.x - w - 1.5f, c.y + h),
-        ImVec2(c.x - w + 3.5f, c.y + h + 3.5f),
+        ImVec2(sc.x - w - 1.8f, sc.y + h),
+        ImVec2(sc.x - w + 3.6f, sc.y + h - 3.6f),
+        ImVec2(sc.x - w + 3.6f, sc.y + h + 3.6f),
         color
     );
+}
+
+void DrawLyricsIcon(ImDrawList* dl, ImVec2 c, ImU32 color) {
+    const ImVec2 sc(std::round(c.x), std::round(c.y));
+    const float tLeft = sc.x - 8.0f;
+    const float tRight = sc.x - 0.5f;
+    const float tMidX = (tLeft + tRight) * 0.5f;
+    const float tTopY = sc.y - 6.0f;
+    const float tBotY = sc.y + 2.2f;
+
+    dl->AddRectFilled(ImVec2(tLeft, tTopY - 1.0f), ImVec2(tRight, tTopY + 1.0f), color, 1.0f);
+    dl->AddRectFilled(ImVec2(tLeft, tTopY), ImVec2(tLeft + 1.6f, tTopY + 2.2f), color, 0.7f);
+    dl->AddRectFilled(ImVec2(tRight - 1.6f, tTopY), ImVec2(tRight, tTopY + 2.2f), color, 0.7f);
+    dl->AddRectFilled(ImVec2(tMidX - 1.05f, tTopY), ImVec2(tMidX + 1.05f, tBotY), color, 1.0f);
+
+    dl->AddRectFilled(ImVec2(sc.x + 1.5f, sc.y - 2.4f), ImVec2(sc.x + 8.5f, sc.y - 0.4f), color, 1.0f);
+    dl->AddRectFilled(ImVec2(sc.x + 1.5f, sc.y + 1.4f), ImVec2(sc.x + 8.5f, sc.y + 3.4f), color, 1.0f);
+    dl->AddRectFilled(ImVec2(sc.x - 5.5f, sc.y + 5.4f), ImVec2(sc.x + 8.5f, sc.y + 7.4f), color, 1.0f);
+}
+
+void DrawCrossIcon(ImDrawList* dl, ImVec2 c, float r, ImU32 color, float thickness = 2.4f) {
+    const ImVec2 sc(std::round(c.x), std::round(c.y));
+    DrawCrispSegment(dl, ImVec2(sc.x - r, sc.y - r), ImVec2(sc.x + r, sc.y + r), thickness, color);
+    DrawCrispSegment(dl, ImVec2(sc.x + r, sc.y - r), ImVec2(sc.x - r, sc.y + r), thickness, color);
+}
+
+void DrawExpandIcon(ImDrawList* dl, ImVec2 c, float r, bool expanded, ImU32 color) {
+    const ImVec2 sc(std::round(c.x), std::round(c.y));
+    const float R = std::round(std::max(7.0f, r));
+    const float t = 2.0f;
+    const float arm = 4.5f;
+
+    if (!expanded) {
+        // Outward corners + diagonal shafts (crisp integer-aligned L-brackets)
+        dl->PathClear();
+        dl->PathLineTo(ImVec2(sc.x + R - arm, sc.y - R));
+        dl->PathLineTo(ImVec2(sc.x + R, sc.y - R));
+        dl->PathLineTo(ImVec2(sc.x + R, sc.y - R + arm));
+        dl->PathStroke(color, 0, t);
+        DrawCrispSegment(dl, ImVec2(sc.x + 2.0f, sc.y - 2.0f), ImVec2(sc.x + R - 0.5f, sc.y - R + 0.5f), t, color);
+
+        dl->PathClear();
+        dl->PathLineTo(ImVec2(sc.x - R + arm, sc.y + R));
+        dl->PathLineTo(ImVec2(sc.x - R, sc.y + R));
+        dl->PathLineTo(ImVec2(sc.x - R, sc.y + R - arm));
+        dl->PathStroke(color, 0, t);
+        DrawCrispSegment(dl, ImVec2(sc.x - 2.0f, sc.y + 2.0f), ImVec2(sc.x - R + 0.5f, sc.y + R - 0.5f), t, color);
+    } else {
+        // Inward corners + diagonal shafts (collapse back from full view)
+        const float inTip = 2.0f;
+        dl->PathClear();
+        dl->PathLineTo(ImVec2(sc.x + inTip, sc.y - inTip - arm));
+        dl->PathLineTo(ImVec2(sc.x + inTip, sc.y - inTip));
+        dl->PathLineTo(ImVec2(sc.x + inTip + arm, sc.y - inTip));
+        dl->PathStroke(color, 0, t);
+        DrawCrispSegment(dl, ImVec2(sc.x + R, sc.y - R), ImVec2(sc.x + inTip + 0.5f, sc.y - inTip - 0.5f), t, color);
+
+        dl->PathClear();
+        dl->PathLineTo(ImVec2(sc.x - inTip, sc.y + inTip + arm));
+        dl->PathLineTo(ImVec2(sc.x - inTip, sc.y + inTip));
+        dl->PathLineTo(ImVec2(sc.x - inTip - arm, sc.y + inTip));
+        dl->PathStroke(color, 0, t);
+        DrawCrispSegment(dl, ImVec2(sc.x - R, sc.y + R), ImVec2(sc.x - inTip - 0.5f, sc.y + inTip + 0.5f), t, color);
+    }
 }
 
 void SaveFavorites(AppState& state) {
@@ -1418,7 +1785,14 @@ void SaveSettings(const AppState& state) {
         nlohmann::json j = {
             { "downloadDir", WideToUtf8(state.downloadDir) },
             { "themeMode", state.themeMode },
-            { "langMode", state.langMode }
+            { "langMode", state.langMode },
+            { "winX", state.winX },
+            { "winY", state.winY },
+            { "winW", state.winW },
+            { "winH", state.winH },
+            { "winMaximized", state.winMaximized },
+            { "volume", state.savedVolume },
+            { "muted", state.savedMuted }
         };
         std::ofstream out(state.settingsJsonPath, std::ios::binary | std::ios::trunc);
         if (out) {
@@ -1426,6 +1800,29 @@ void SaveSettings(const AppState& state) {
         }
     } catch (...) {
     }
+}
+
+bool CaptureWindowPlacement(HWND hwnd, AppState& state) {
+    if (!hwnd) return false;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(hwnd, &wp)) return false;
+
+    const int nx = static_cast<int>(wp.rcNormalPosition.left);
+    const int ny = static_cast<int>(wp.rcNormalPosition.top);
+    const int nw = std::max(kMinWindowWidth, static_cast<int>(wp.rcNormalPosition.right - wp.rcNormalPosition.left));
+    const int nh = std::max(kMinWindowHeight, static_cast<int>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top));
+    const bool maxNow = (wp.showCmd == SW_SHOWMAXIMIZED);
+
+    if (nx != state.winX || ny != state.winY || nw != state.winW || nh != state.winH || maxNow != state.winMaximized) {
+        state.winX = nx;
+        state.winY = ny;
+        state.winW = nw;
+        state.winH = nh;
+        state.winMaximized = maxNow;
+        return true;
+    }
+    return false;
 }
 
 bool ApplySaveDirectory(AppState& state, const std::wstring& requestedDir, bool syncFavorites = true) {
@@ -1463,20 +1860,73 @@ bool ApplySaveDirectory(AppState& state, const std::wstring& requestedDir, bool 
     return true;
 }
 
-void LoadStartupSettings(const std::wstring& settingsPath, int& outThemeMode, int& outLangMode, std::wstring& outDownloadDir) {
-    outThemeMode = 0;
-    outLangMode = 0;
-    outDownloadDir.clear();
+struct StartupPersistedSettings {
+    int themeMode = 0;
+    int langMode = 0;
+    std::wstring downloadDir;
+    int winX = 100;
+    int winY = 100;
+    int winW = 1380;
+    int winH = 860;
+    bool winMaximized = false;
+    float volume = 0.85f;
+    bool muted = false;
+};
+
+void LoadStartupSettings(const std::wstring& settingsPath, StartupPersistedSettings& outCfg) {
+    outCfg = StartupPersistedSettings{};
     try {
         std::ifstream in(settingsPath, std::ios::binary);
         if (!in) return;
         const auto j = nlohmann::json::parse(in);
         if (!j.is_object()) return;
-        outThemeMode = std::clamp(j.value("themeMode", 0), 0, 2);
-        outLangMode = std::clamp(j.value("langMode", 0), 0, 2);
+        outCfg.themeMode = std::clamp(j.value("themeMode", 0), 0, 2);
+        outCfg.langMode = std::clamp(j.value("langMode", 0), 0, 2);
         const std::string dlUtf8 = j.value("downloadDir", "");
         if (!dlUtf8.empty()) {
-            outDownloadDir = muzeon::HttpClient::utf8ToWide(dlUtf8);
+            outCfg.downloadDir = muzeon::HttpClient::utf8ToWide(dlUtf8);
+        }
+        outCfg.volume = std::clamp(j.value("volume", 0.85f), 0.0f, 1.0f);
+        outCfg.muted = j.value("muted", false);
+        outCfg.winMaximized = j.value("winMaximized", false);
+
+        if (j.contains("winW") && j.contains("winH")) {
+            int w = std::max(kMinWindowWidth, j.value("winW", 1380));
+            int h = std::max(kMinWindowHeight, j.value("winH", 860));
+            int x = j.value("winX", 100);
+            int y = j.value("winY", 100);
+            RECT testRc{ x, y, x + w, y + h };
+            HMONITOR mon = MonitorFromRect(&testRc, MONITOR_DEFAULTTONULL);
+            if (!mon) {
+                mon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(mon, &mi)) {
+                    const int workW = std::max(480, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+                    const int workH = std::max(360, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
+                    const int cw = std::min(w, workW);
+                    const int ch = std::min(h, workH);
+                    outCfg.winW = cw;
+                    outCfg.winH = ch;
+                    outCfg.winX = mi.rcWork.left + (workW - cw) / 2;
+                    outCfg.winY = mi.rcWork.top + (workH - ch) / 2;
+                }
+            } else {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(mon, &mi)) {
+                    const int workW = std::max(480, static_cast<int>(mi.rcWork.right - mi.rcWork.left));
+                    const int workH = std::max(360, static_cast<int>(mi.rcWork.bottom - mi.rcWork.top));
+                    w = std::min(w, workW);
+                    h = std::min(h, workH);
+                    x = std::clamp(x, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right - w));
+                    y = std::clamp(y, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom - h));
+                }
+                outCfg.winX = x;
+                outCfg.winY = y;
+                outCfg.winW = w;
+                outCfg.winH = h;
+            }
         }
     } catch (...) {
     }
@@ -2154,11 +2604,106 @@ void OpenFolderInExplorer(const std::wstring& dir) {
     ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void TriggerLyricsLookupForTrack(AppState& state, const muzeon::TrackMetadata& track) {
+    const std::string key = track.artist + "|" + track.title;
+    uint64_t mySeq = 0;
+    {
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        if (key == state.lyricsTrackKey && (state.lyricsStatus == 1 || state.lyricsStatus == 2)) {
+            return;
+        }
+        mySeq = ++state.lyricsSeq;
+        state.lyricsTrackKey = key;
+        state.currentLyrics = muzeon::TrackLyricsResult{};
+        state.lyricsStatus = 1;
+        state.lyricsTranslating = false;
+        state.lyricsShowTranslation = false;
+        state.lyricsTranslatedLangIdx = -1;
+        state.lastActiveLyricIdx = -1;
+        state.lyricsLineGlow.clear();
+        state.lyricsSmoothScrollY = -1.0f;
+        state.lyricsManualScrollUntil = 0.0;
+        state.showLyricsPanel = false;
+    }
+
+    auto ctrl = state.searchCtrl;
+    const std::string artist = track.artist;
+    const std::string title = track.title;
+    const int durationSec = track.durationSec;
+
+    std::thread([&state, ctrl, mySeq, artist, title, durationSec]() {
+        auto isCancelled = [&state, ctrl, mySeq]() -> bool {
+            return ctrl->shuttingDown.load() || state.lyricsSeq.load() != mySeq;
+        };
+        muzeon::TrackLyricsResult res = muzeon::ParserEngine::fetchTrackLyrics(artist, title, durationSec, isCancelled);
+        std::lock_guard<std::mutex> guardLock(ctrl->m);
+        if (ctrl->destroyed || ctrl->shuttingDown.load() || state.lyricsSeq.load() != mySeq) return;
+
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        if (res.found && !res.lines.empty()) {
+            state.currentLyrics = std::move(res);
+            state.lyricsStatus = 2;
+        } else {
+            state.currentLyrics = muzeon::TrackLyricsResult{};
+            state.lyricsStatus = -1;
+            state.showLyricsPanel = false;
+        }
+    }).detach();
+}
+
+void TriggerLyricsTranslation(AppState& state) {
+    uint64_t mySeq = 0;
+    std::vector<std::string> sourceLines;
+    const int langIdx = (state.lyricsTransLangIdx == 1) ? 1 : 0;
+    const std::string targetLang = (langIdx == 1) ? "en" : "ru";
+    {
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        if (state.lyricsStatus != 2 || state.lyricsTranslating || state.currentLyrics.lines.empty()) {
+            return;
+        }
+        mySeq = state.lyricsSeq.load();
+        state.lyricsTranslating = true;
+        sourceLines.reserve(state.currentLyrics.lines.size());
+        for (const auto& l : state.currentLyrics.lines) {
+            sourceLines.push_back(l.text);
+        }
+    }
+
+    auto ctrl = state.searchCtrl;
+    const bool eng = state.isEnglish;
+    std::thread([&state, ctrl, mySeq, sourceLines = std::move(sourceLines), targetLang, langIdx, eng]() {
+        auto isCancelled = [&state, ctrl, mySeq]() -> bool {
+            return ctrl->shuttingDown.load() || state.lyricsSeq.load() != mySeq;
+        };
+        std::vector<std::string> translated;
+        const bool ok = muzeon::ParserEngine::translateLyricsLines(sourceLines, targetLang, translated, isCancelled);
+
+        std::lock_guard<std::mutex> guardLock(ctrl->m);
+        if (ctrl->destroyed || ctrl->shuttingDown.load() || state.lyricsSeq.load() != mySeq) return;
+
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        state.lyricsTranslating = false;
+        if (ok && translated.size() == state.currentLyrics.lines.size()) {
+            for (size_t i = 0; i < translated.size(); ++i) {
+                state.currentLyrics.lines[i].translatedText = std::move(translated[i]);
+            }
+            state.lyricsTranslatedLangIdx = langIdx;
+            state.lyricsShowTranslation = true;
+        } else {
+            state.statusMessage = T(eng, "Не удалось перевести текст песни", "Failed to translate lyrics");
+        }
+    }).detach();
+}
+
 void PlayTrack(AppState& state, const muzeon::TrackMetadata& track) {
     const bool eng = state.isEnglish;
     state.currentTrack = track;
     state.hasCurrentTrack = true;
     state.isSeeking = false;
+    state.lastAutoSkippedWaveId.clear();
+    state.desiredWavePlayId.clear();
+
+    TriggerLyricsLookupForTrack(state, track);
 
     std::error_code ec;
     const std::wstring cleanW = muzeon::HttpClient::utf8ToWide(track.cleanFilename);
@@ -2232,7 +2777,13 @@ enum class WaveTrackAction {
 
 void DownloadTrackToDir(AppState& state, const muzeon::TrackMetadata& track, const std::wstring& targetDir, bool isFav);
 
-void ResolveWaveTrackAsync(AppState& state, const std::string& trackId, WaveTrackAction action) {
+void ResolveWaveTrackAsync(
+    AppState& state,
+    const std::string& trackId,
+    WaveTrackAction action,
+    int dirDelta = 1,
+    int remainingSkips = 12
+) {
     auto ctrl = state.searchCtrl;
     const uint64_t myWaveSeq = state.waveGenSeq.load();
     const bool eng = state.isEnglish;
@@ -2244,9 +2795,22 @@ void ResolveWaveTrackAsync(AppState& state, const std::string& trackId, WaveTrac
         for (auto& wt : state.waveTracks) {
             if (wt.id == trackId) {
                 if (wt.waveResolveState == 1) {
-                    return; // Already resolving on demand
+                    if (action == WaveTrackAction::Play) {
+                        state.desiredWavePlayId = trackId;
+                        state.desiredWavePlayDir = (dirDelta < 0) ? -1 : 1;
+                        state.desiredWavePlayBudget = remainingSkips;
+                        state.statusMessage = std::string(T(eng,
+                            "Поиск полной версии: ",
+                            "Finding full version: ")) + wt.artist + " — " + wt.title + "...";
+                    }
+                    return; // Already resolving (on demand or background)
                 }
                 wt.waveResolveState = 1;
+                if (action == WaveTrackAction::Play) {
+                    state.desiredWavePlayId = trackId;
+                    state.desiredWavePlayDir = (dirDelta < 0) ? -1 : 1;
+                    state.desiredWavePlayBudget = remainingSkips;
+                }
                 targetCopy = wt;
                 found = true;
                 state.statusMessage = std::string(T(eng,
@@ -2258,7 +2822,7 @@ void ResolveWaveTrackAsync(AppState& state, const std::string& trackId, WaveTrac
     }
     if (!found) return;
 
-    std::thread([&state, ctrl, myWaveSeq, trackId, targetCopy, action, rules, eng]() mutable {
+    std::thread([&state, ctrl, myWaveSeq, trackId, targetCopy, action, dirDelta, remainingSkips, rules, eng]() mutable {
         auto isCancelled = [&state, ctrl, myWaveSeq]() -> bool {
             return ctrl->shuttingDown.load() || state.waveGenSeq.load() != myWaveSeq;
         };
@@ -2279,10 +2843,25 @@ void ResolveWaveTrackAsync(AppState& state, const std::string& trackId, WaveTrac
                 }
             }
             if (!ok) {
-                state.statusMessage = std::string(T(eng,
-                    "Полная версия не найдена: ",
-                    "Full version not found: ")) + targetCopy.artist + " — " + targetCopy.title;
+                if (state.desiredWavePlayId == trackId) {
+                    state.desiredWavePlayId.clear();
+                }
+                if (action == WaveTrackAction::Play && remainingSkips > 0) {
+                    state.lastAutoSkippedWaveId = trackId;
+                    state.pendingWaveSkipDelta = (dirDelta < 0) ? -1 : 1;
+                    state.pendingWaveSkipBudget = remainingSkips - 1;
+                    state.statusMessage = std::string(T(eng,
+                        "Пропущен (не найден): ",
+                        "Skipped (not found): ")) + targetCopy.artist + " — " + targetCopy.title;
+                } else {
+                    state.statusMessage = std::string(T(eng,
+                        "Полная версия не найдена: ",
+                        "Full version not found: ")) + targetCopy.artist + " — " + targetCopy.title;
+                }
             } else if (action == WaveTrackAction::Play) {
+                if (state.desiredWavePlayId == trackId) {
+                    state.desiredWavePlayId.clear();
+                }
                 state.statusMessage = std::string(T(eng,
                     "Полная версия готова: ",
                     "Full version ready: ")) + targetCopy.artist + " — " + targetCopy.title;
@@ -2364,6 +2943,20 @@ void StartWaveBackgroundPreResolve(AppState& state, uint64_t myWaveSeq, size_t m
                             break;
                         }
                     }
+                    if (state.desiredWavePlayId == copy.id) {
+                        state.desiredWavePlayId.clear();
+                        if (ok) {
+                            state.pendingWavePlayTrack = copy;
+                            state.hasPendingWavePlay = true;
+                        } else if (state.desiredWavePlayBudget > 0) {
+                            state.lastAutoSkippedWaveId = copy.id;
+                            state.pendingWaveSkipDelta = (state.desiredWavePlayDir < 0) ? -1 : 1;
+                            state.pendingWaveSkipBudget = state.desiredWavePlayBudget - 1;
+                            state.statusMessage = std::string(T(eng,
+                                "Пропущен (не найден): ",
+                                "Skipped (not found): ")) + copy.artist + " — " + copy.title;
+                        }
+                    }
                 }
             }));
         }
@@ -2400,15 +2993,25 @@ void TriggerWaveLoad(AppState& state) {
 
     const bool eng = state.isEnglish;
     const auto rules = state.customRules;
-    const int regIdx = std::clamp(state.waveRegionIdx, 0, 2);
-    const std::string region = (regIdx == 1) ? "ru" : ((regIdx == 2) ? "us" : "world");
+    const int regIdx = std::clamp(state.waveRegionIdx, 0, 6);
+    static const char* kRegionSlugs[7] = {
+        "world",
+        "ru",
+        "us",
+        "apple_world",
+        "apple_us",
+        "apple_eu",
+        "apple_ru"
+    };
+    const std::string region = kRegionSlugs[regIdx];
+    const bool isAppleChart = (regIdx >= 3);
 
     {
         std::lock_guard<std::mutex> lock(state.dataMutex);
         state.waveTracks.clear();
-        state.statusMessage = T(eng,
-            "Загрузка чарта Shazam Top 200...",
-            "Loading Shazam Top 200 chart...");
+        state.statusMessage = isAppleChart
+            ? T(eng, "Загрузка чарта Apple Music Top 200...", "Loading Apple Music Top 200 chart...")
+            : T(eng, "Загрузка чарта Shazam Top 200...", "Loading Shazam Top 200 chart...");
     }
 
     std::thread([&state, ctrl, myWaveSeq, region, rules, eng]() {
@@ -2433,19 +3036,28 @@ void TriggerWaveLoad(AppState& state) {
     }).detach();
 }
 
-void PlayRelativeTrack(AppState& state, int delta) {
+void PlayRelativeTrack(AppState& state, int delta, int remainingSkips = 12) {
     std::vector<muzeon::TrackMetadata> snapshot;
+    std::string anchorId;
+    bool usingSkipAnchor = false;
+    bool usingWave = false;
     {
         std::lock_guard<std::mutex> lock(state.dataMutex);
         if (state.activeTab == 1 && !state.favorites.empty()) {
             snapshot = state.favorites;
-        } else if (state.activeTab == 2 && !state.waveTracks.empty()) {
+        } else if ((state.activeTab == 2 ||
+                    (state.hasCurrentTrack && state.currentTrack.source == "wave" && state.activeTab != 1 && state.activeTab != 5)) &&
+                   !state.waveTracks.empty()) {
             snapshot = state.waveTracks;
+            usingWave = true;
         } else if (state.activeTab == 5 && !state.detectedBrowserTracks.empty()) {
             snapshot = state.detectedBrowserTracks;
         } else {
             snapshot = state.tracks;
         }
+        usingSkipAnchor = !state.lastAutoSkippedWaveId.empty();
+        anchorId = usingSkipAnchor ? state.lastAutoSkippedWaveId : state.currentTrack.id;
+        state.lastAutoSkippedWaveId.clear();
     }
     if (snapshot.empty()) return;
 
@@ -2459,24 +3071,453 @@ void PlayRelativeTrack(AppState& state, int delta) {
     int foundPos = -1;
     for (size_t k = 0; k < visibleIdx.size(); ++k) {
         const auto& t = snapshot[visibleIdx[k]];
-        if (t.id == state.currentTrack.id &&
-            (t.streamUrl == state.currentTrack.streamUrl ||
+        if (t.id == anchorId &&
+            (usingSkipAnchor ||
+             t.streamUrl == state.currentTrack.streamUrl ||
              (!t.id.empty() && t.source == "soundcloud" && state.currentTrack.source == "soundcloud") ||
-             (!t.id.empty() && t.source == "wave" && state.currentTrack.source == "wave"))) {
+             (!t.id.empty() && t.source == "wave"))) {
             foundPos = static_cast<int>(k);
             break;
         }
     }
     const int count = static_cast<int>(visibleIdx.size());
-    const int nextPos = (foundPos < 0)
+    const int stepDir = (delta < 0) ? -1 : 1;
+    int nextPos = (foundPos < 0)
         ? 0
-        : ((foundPos + delta) % count + count) % count;
+        : ((foundPos + stepDir) % count + count) % count;
+
+    if (usingWave) {
+        int pickedPos = -1;
+        for (int attempt = 0; attempt < count; ++attempt) {
+            const int candidatePos = (foundPos < 0)
+                ? ((attempt * stepDir) % count + count) % count
+                : ((foundPos + stepDir * (attempt + 1)) % count + count) % count;
+            const auto& cand = snapshot[visibleIdx[static_cast<size_t>(candidatePos)]];
+            if (cand.waveResolveState == -1 && cand.streamUrl.empty()) {
+                continue; // Automatically skip Wave tracks whose full version wasn't found
+            }
+            pickedPos = candidatePos;
+            break;
+        }
+        if (pickedPos < 0) {
+            std::lock_guard<std::mutex> lock(state.dataMutex);
+            state.statusMessage = T(state.isEnglish,
+                "В списке Волны не осталось доступных полных треков",
+                "No playable full tracks left in Wave list");
+            return;
+        }
+        nextPos = pickedPos;
+    }
+
     const auto& nextTrack = snapshot[visibleIdx[static_cast<size_t>(nextPos)]];
     if (nextTrack.source == "wave" && nextTrack.streamUrl.empty()) {
-        ResolveWaveTrackAsync(state, nextTrack.id, WaveTrackAction::Play);
+        ResolveWaveTrackAsync(state, nextTrack.id, WaveTrackAction::Play, stepDir, remainingSkips);
     } else {
         PlayTrack(state, nextTrack);
     }
+}
+
+void SaveCurrentLyricsToTxt(AppState& state, HWND hwnd, const muzeon::TrackLyricsResult& lyricsCopy, bool showTrans, bool en) {
+    std::string trackBase;
+    if (!state.currentTrack.artist.empty() && !state.currentTrack.title.empty()) {
+        trackBase = state.currentTrack.artist + " - " + state.currentTrack.title;
+    } else if (!state.currentTrack.title.empty()) {
+        trackBase = state.currentTrack.title;
+    } else if (!state.currentTrack.cleanFilename.empty()) {
+        trackBase = WideToUtf8(fs::path(muzeon::HttpClient::utf8ToWide(state.currentTrack.cleanFilename)).stem().wstring());
+    } else {
+        trackBase = "lyrics";
+    }
+
+    std::string safeStem = muzeon::Sanitizer::makeSafePathComponent(trackBase);
+    if (safeStem.empty()) safeStem = "lyrics";
+    const std::wstring defaultFilename = muzeon::HttpClient::utf8ToWide(safeStem + ".txt");
+
+    std::wstring chosenPath = PickSaveTextFileDialog(
+        hwnd,
+        state.downloadDir,
+        defaultFilename,
+        en ? L"Save lyrics as .txt" : L"Сохранить текст песни в .txt",
+        en
+    );
+    if (chosenPath.empty()) return;
+
+    fs::path outPath(chosenPath);
+    if (!outPath.has_extension()) {
+        outPath += L".txt";
+    }
+
+    std::string content;
+    content.reserve(4096);
+    if (!state.currentTrack.artist.empty() && !state.currentTrack.title.empty()) {
+        content += state.currentTrack.artist + " — " + state.currentTrack.title + "\r\n\r\n";
+    } else if (!state.currentTrack.title.empty()) {
+        content += state.currentTrack.title + "\r\n\r\n";
+    }
+
+    for (size_t i = 0; i < lyricsCopy.lines.size(); ++i) {
+        const auto& line = lyricsCopy.lines[i];
+        content += line.text;
+        content += "\r\n";
+        if (showTrans && !line.translatedText.empty() && line.translatedText != line.text) {
+            content += line.translatedText;
+            content += "\r\n";
+            if (i + 1 < lyricsCopy.lines.size()) {
+                content += "\r\n";
+            }
+        }
+    }
+
+    try {
+        std::error_code ec;
+        if (outPath.has_parent_path()) {
+            fs::create_directories(outPath.parent_path(), ec);
+        }
+        std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            static constexpr unsigned char kUtf8Bom[3] = { 0xEFu, 0xBBu, 0xBFu };
+            out.write(reinterpret_cast<const char*>(kUtf8Bom), 3);
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+            out.flush();
+            std::lock_guard<std::mutex> lock(state.dataMutex);
+            state.statusMessage = T(en, "Текст сохранён: ", "Lyrics saved: ") + WideToUtf8(outPath.filename().wstring());
+        } else {
+            std::lock_guard<std::mutex> lock(state.dataMutex);
+            state.statusMessage = T(en, "Не удалось сохранить .txt файл", "Failed to save .txt file");
+        }
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        state.statusMessage = T(en, "Не удалось сохранить .txt файл", "Failed to save .txt file");
+    }
+}
+
+void DrawLyricsPanel(AppState& state, bool en, const ImGuiViewport* vp, HWND hwnd) {
+    if (!state.showLyricsPanel || !state.hasCurrentTrack) return;
+
+    muzeon::TrackLyricsResult lyricsCopy;
+    bool translating = false;
+    bool showTrans = false;
+    int lyricsStatus = 0;
+    {
+        std::lock_guard<std::mutex> lock(state.dataMutex);
+        lyricsCopy = state.currentLyrics;
+        translating = state.lyricsTranslating;
+        showTrans = state.lyricsShowTranslation;
+        lyricsStatus = state.lyricsStatus;
+    }
+    if (lyricsStatus != 2 || lyricsCopy.lines.empty()) return;
+
+    // Reserve full height for the bottom PlayerBar so the lyrics overlay never covers player controls
+    const float reservedBottom = state.hasCurrentTrack ? 122.0f : 14.0f;
+    const float padOuter = 12.0f;
+
+    float panelW = 0.0f;
+    float panelH = 0.0f;
+    ImVec2 panelPos;
+    if (state.lyricsExpanded) {
+        panelPos = ImVec2(vp->Pos.x + padOuter, vp->Pos.y + padOuter);
+        panelW = std::max(260.0f, vp->Size.x - padOuter * 2.0f);
+        panelH = std::max(200.0f, vp->Size.y - reservedBottom - padOuter);
+    } else {
+        panelW = std::min(700.0f, std::max(280.0f, vp->Size.x - 32.0f));
+        panelH = std::min(620.0f, std::max(240.0f, vp->Size.y - reservedBottom - 20.0f));
+        panelPos = ImVec2(
+            vp->Pos.x + vp->Size.x - panelW - 18.0f,
+            vp->Pos.y + vp->Size.y - reservedBottom - panelH
+        );
+    }
+
+    ImGui::SetNextWindowPos(panelPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(panelW, panelH), ImGuiCond_Always);
+
+    const bool dark = state.isDarkTheme;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, dark ? ImVec4(0.067f, 0.086f, 0.094f, 0.99f) : ImVec4(1.0f, 1.0f, 1.0f, 0.99f));
+    ImGui::PushStyleColor(ImGuiCol_Border, dark ? ImVec4(0.149f, 0.196f, 0.212f, 1.0f) : ImVec4(0.788f, 0.835f, 0.808f, 1.0f));
+
+    if (ImGui::Begin(
+            "##muzeon_lyrics_panel",
+            &state.showLyricsPanel,
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+        const float hdrW = ImGui::GetContentRegionAvail().x;
+        const float hdrBtnsW = 40.0f + 8.0f + 40.0f;
+
+        if (state.fontHeading) ImGui::PushFont(state.fontHeading);
+        const std::string hdrTitle = EllipsizeUtf8ToWidth(
+            state.currentTrack.artist + " — " + state.currentTrack.title,
+            std::max(100.0f, hdrW - hdrBtnsW - 12.0f)
+        );
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(hdrTitle.c_str());
+        if (state.fontHeading) ImGui::PopFont();
+
+        const float btnsStartX = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - hdrBtnsW;
+        const ImU32 hdrIconCol = dark ? IM_COL32(236, 242, 245, 255) : IM_COL32(24, 34, 48, 255);
+
+        ImGui::SameLine(std::max(100.0f, btnsStartX));
+        PushSecondaryButtonColors(dark);
+        if (CenteredButton("##expand_lyrics", ImVec2(40.0f, 36.0f))) {
+            state.lyricsExpanded = !state.lyricsExpanded;
+        }
+        {
+            const ImVec2 bMin = ImGui::GetItemRectMin();
+            const ImVec2 bMax = ImGui::GetItemRectMax();
+            DrawExpandIcon(
+                ImGui::GetWindowDrawList(),
+                ImVec2((bMin.x + bMax.x) * 0.5f, (bMin.y + bMax.y) * 0.5f),
+                6.5f,
+                state.lyricsExpanded,
+                hdrIconCol
+            );
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", state.lyricsExpanded
+                ? T(en, "Вернуть обычный размер окна", "Restore compact size")
+                : T(en, "Развернуть на всё окно (без перекрытия плеера)", "Expand to full workspace (above player)"));
+        }
+
+        ImGui::SameLine(0.0f, 8.0f);
+        if (CenteredButton("##close_lyrics", ImVec2(40.0f, 36.0f))) {
+            state.showLyricsPanel = false;
+        }
+        {
+            const ImVec2 cMin = ImGui::GetItemRectMin();
+            const ImVec2 cMax = ImGui::GetItemRectMax();
+            DrawCrossIcon(
+                ImGui::GetWindowDrawList(),
+                ImVec2((cMin.x + cMax.x) * 0.5f, (cMin.y + cMax.y) * 0.5f),
+                6.8f,
+                hdrIconCol,
+                2.4f
+            );
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", T(en, "Закрыть окно с текстом", "Close lyrics panel"));
+        }
+        ImGui::PopStyleColor(4);
+
+        const std::string subMeta =
+            lyricsCopy.sourceLabel +
+            (lyricsCopy.hasTimestamps
+                ? T(en, " · Синхр. караоке (клик по строке — перемотка)", " · Synced karaoke (click line to seek)")
+                : T(en, " · Текст песни", " · Lyrics"));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", subMeta.c_str());
+        ImGui::PopTextWrapPos();
+
+        ImGui::Spacing();
+
+        // Translation, export & auto-scroll toolbar
+        const char* langOpts[] = { "RU", "EN" };
+        if (CenteredComboBox("##lyr_lang", &state.lyricsTransLangIdx, langOpts, 2, ImVec2(72.0f, 34.0f), dark)) {
+            if (showTrans) {
+                TriggerLyricsTranslation(state);
+            }
+        }
+        WrapSameLine(146.0f);
+
+        if (showTrans) PushAccentButtonColors();
+        else PushSecondaryButtonColors(dark);
+        const char* transLabel = translating
+            ? T(en, "Перевод...##lyr_tr", "Translating...##lyr_tr")
+            : (showTrans ? T(en, "Перевод: вкл##lyr_tr", "Translate: on##lyr_tr") : T(en, "Перевести##lyr_tr", "Translate##lyr_tr"));
+        if (CenteredButton(transLabel, ImVec2(146.0f, 34.0f)) && !translating) {
+            const bool hasReadyTranslation = !lyricsCopy.lines.empty() && !lyricsCopy.lines[0].translatedText.empty();
+            if (showTrans) {
+                state.lyricsShowTranslation = false;
+            } else if (hasReadyTranslation && state.lyricsTranslatedLangIdx == state.lyricsTransLangIdx) {
+                state.lyricsShowTranslation = true;
+            } else {
+                TriggerLyricsTranslation(state);
+            }
+        }
+        ImGui::PopStyleColor(4);
+
+        WrapSameLine(142.0f);
+        PushSecondaryButtonColors(dark);
+        if (CenteredButton(T(en, "Сохранить .txt##lyr_save", "Save .txt##lyr_save"), ImVec2(142.0f, 34.0f))) {
+            SaveCurrentLyricsToTxt(state, hwnd, lyricsCopy, showTrans, en);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", showTrans
+                ? T(en, "Сохранить текст и перевод в файл .txt", "Save lyrics with translation to a .txt file")
+                : T(en, "Сохранить текст песни в файл .txt", "Save lyrics to a .txt file"));
+        }
+        ImGui::PopStyleColor(4);
+
+        if (lyricsCopy.hasTimestamps) {
+            WrapSameLine(148.0f);
+            ImGui::Checkbox(T(en, "Автопрокрутка##lyr_auto", "Auto-scroll##lyr_auto"), &state.lyricsAutoScroll);
+        }
+
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        const double curSec = static_cast<double>(state.player.getPositionSeconds());
+        int activeIdx = -1;
+        if (lyricsCopy.hasTimestamps) {
+            for (int i = 0; i < static_cast<int>(lyricsCopy.lines.size()); ++i) {
+                if (lyricsCopy.lines[static_cast<size_t>(i)].timeSec >= 0.0 &&
+                    lyricsCopy.lines[static_cast<size_t>(i)].timeSec <= curSec + 0.25) {
+                    activeIdx = i;
+                }
+            }
+        }
+        if (activeIdx >= 0) {
+            state.lastActiveLyricIdx = activeIdx;
+        }
+
+        const ImVec4 activeCol = dark
+            ? ImVec4(0.220f, 0.945f, 0.165f, 1.0f)
+            : ImVec4(0.035f, 0.560f, 0.000f, 1.0f);
+        const ImVec4 pastCol = dark
+            ? ImVec4(0.55f, 0.61f, 0.64f, 0.72f)
+            : ImVec4(0.45f, 0.50f, 0.52f, 0.76f);
+        const ImVec4 futureCol = dark
+            ? ImVec4(0.84f, 0.88f, 0.90f, 0.86f)
+            : ImVec4(0.14f, 0.18f, 0.22f, 0.88f);
+        const ImVec4 transCol = dark
+            ? ImVec4(0.62f, 0.86f, 0.65f, 1.0f)
+            : ImVec4(0.11f, 0.45f, 0.16f, 1.0f);
+
+        if (state.lyricsLineGlow.size() != lyricsCopy.lines.size()) {
+            state.lyricsLineGlow.assign(lyricsCopy.lines.size(), 0.0f);
+            if (activeIdx >= 0 && activeIdx < static_cast<int>(state.lyricsLineGlow.size())) {
+                state.lyricsLineGlow[static_cast<size_t>(activeIdx)] = 1.0f;
+            }
+            state.lyricsSmoothScrollY = -1.0f;
+        }
+
+        const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.05f);
+        const float glowEase = 1.0f - std::exp(-7.5f * dt);
+
+        ImGui::BeginChild("##lyrics_scroll", ImVec2(0, 0), false);
+        const ImGuiIO& io = ImGui::GetIO();
+        if (ImGui::IsWindowHovered() && std::fabs(io.MouseWheel) > 0.01f) {
+            state.lyricsManualScrollUntil = ImGui::GetTime() + 3.2;
+            state.lyricsSmoothScrollY = ImGui::GetScrollY();
+        }
+
+        ImFont* bodyFont = state.lyricsExpanded ? state.fontLyricsBig : state.fontLyrics;
+        if (bodyFont) ImGui::PushFont(bodyFont);
+        const float fixedIndent = 14.0f;
+        const float wrapW = std::max(140.0f, ImGui::GetContentRegionAvail().x - fixedIndent - 12.0f);
+        float activeTargetCenterRelY = -1.0f;
+
+        for (int i = 0; i < static_cast<int>(lyricsCopy.lines.size()); ++i) {
+            const auto& line = lyricsCopy.lines[static_cast<size_t>(i)];
+            const bool isActive = (lyricsCopy.hasTimestamps && i == activeIdx);
+            const bool isPast = (lyricsCopy.hasTimestamps && activeIdx >= 0 && i < activeIdx);
+
+            const float targetGlow = isActive ? 1.0f : 0.0f;
+            float& glow = state.lyricsLineGlow[static_cast<size_t>(i)];
+            glow += (targetGlow - glow) * glowEase;
+
+            const ImVec4 baseCol = isPast ? pastCol : futureCol;
+            const ImVec4 lineCol(
+                baseCol.x + (activeCol.x - baseCol.x) * glow,
+                baseCol.y + (activeCol.y - baseCol.y) * glow,
+                baseCol.z + (activeCol.z - baseCol.z) * glow,
+                baseCol.w + (activeCol.w - baseCol.w) * glow
+            );
+
+            const float relStartY = ImGui::GetCursorPosY();
+            const ImVec2 lineStart = ImGui::GetCursorScreenPos();
+            const float availRowW = ImGui::GetContentRegionAvail().x;
+
+            // Draw smooth soft highlight pill & left indicator behind the row without changing text wrapping width
+            ImGui::PushID(i);
+            ImGui::BeginGroup();
+            ImGui::Dummy(ImVec2(0.0f, 3.0f));
+            ImGui::Indent(fixedIndent);
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapW);
+            ImGui::TextColored(lineCol, "%s", line.text.c_str());
+            if (showTrans && !line.translatedText.empty() && line.translatedText != line.text) {
+                const ImVec4 trCol(
+                    transCol.x,
+                    transCol.y,
+                    transCol.z,
+                    (0.74f + 0.26f * glow)
+                );
+                ImGui::TextColored(trCol, "%s", line.translatedText.c_str());
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::Unindent(fixedIndent);
+            ImGui::Dummy(ImVec2(0.0f, 3.0f));
+            ImGui::EndGroup();
+
+            const float relEndY = ImGui::GetCursorPosY();
+            const ImVec2 itemMin = ImGui::GetItemRectMin();
+            const ImVec2 itemMax = ImGui::GetItemRectMax();
+
+            if (glow > 0.015f) {
+                const int pillAlpha = static_cast<int>(std::round(glow * (dark ? 28.0f : 20.0f)));
+                const int barAlpha = static_cast<int>(std::round(glow * 255.0f));
+                ImGui::GetWindowDrawList()->AddRectFilled(
+                    ImVec2(lineStart.x + 2.0f, itemMin.y),
+                    ImVec2(lineStart.x + availRowW - 2.0f, itemMax.y),
+                    IM_COL32(18, 212, 0, pillAlpha),
+                    8.0f
+                );
+                ImGui::GetWindowDrawList()->AddRectFilled(
+                    ImVec2(lineStart.x + 4.0f, itemMin.y + 4.0f),
+                    ImVec2(lineStart.x + 8.0f, itemMax.y - 4.0f),
+                    IM_COL32(18, 212, 0, barAlpha),
+                    2.0f
+                );
+            }
+
+            if (lyricsCopy.hasTimestamps && line.timeSec >= 0.0) {
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(lineStart.x + 2.0f, itemMin.y),
+                        ImVec2(lineStart.x + availRowW - 2.0f, itemMax.y),
+                        dark ? IM_COL32(255, 255, 255, 14) : IM_COL32(18, 212, 0, 14),
+                        8.0f
+                    );
+                }
+                if (ImGui::IsItemClicked()) {
+                    state.player.seekSeconds(static_cast<float>(line.timeSec));
+                    state.lastActiveLyricIdx = i;
+                    state.lyricsManualScrollUntil = 0.0;
+                }
+            }
+            if (isActive) {
+                activeTargetCenterRelY = (relStartY + relEndY) * 0.5f;
+            }
+            ImGui::PopID();
+            ImGui::Spacing();
+            if (state.lyricsExpanded) {
+                ImGui::Spacing();
+            }
+        }
+        if (bodyFont) ImGui::PopFont();
+
+        if (state.lyricsAutoScroll &&
+            activeTargetCenterRelY >= 0.0f &&
+            ImGui::GetTime() >= state.lyricsManualScrollUntil) {
+            const float winH = ImGui::GetWindowHeight();
+            const float maxScrollY = ImGui::GetScrollMaxY();
+            const float desiredY = std::clamp(activeTargetCenterRelY - winH * 0.40f, 0.0f, std::max(0.0f, maxScrollY));
+            if (state.lyricsSmoothScrollY < 0.0f) {
+                state.lyricsSmoothScrollY = desiredY;
+            } else {
+                const float speed = (std::fabs(desiredY - state.lyricsSmoothScrollY) > winH * 1.4f) ? 11.0f : 5.2f;
+                const float scrollEase = 1.0f - std::exp(-speed * dt);
+                state.lyricsSmoothScrollY += (desiredY - state.lyricsSmoothScrollY) * scrollEase;
+            }
+            ImGui::SetScrollY(state.lyricsSmoothScrollY);
+        } else {
+            state.lyricsSmoothScrollY = ImGui::GetScrollY();
+        }
+        ImGui::EndChild();
+    }
+    ImGui::End();
+
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(2);
 }
 
 void DownloadTrackToDir(AppState& state, const muzeon::TrackMetadata& track, const std::wstring& targetDir, bool isFav) {
@@ -2676,24 +3717,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     const std::wstring localAppMuzeon = GetLocalAppDataFolder() + L"\\Muzeon";
     const std::wstring startupSettingsPath = localAppMuzeon + L"\\settings.json";
-    int startupThemeMode = 0;
-    int startupLangMode = 0;
-    std::wstring startupDownloadDir;
-    LoadStartupSettings(startupSettingsPath, startupThemeMode, startupLangMode, startupDownloadDir);
+    StartupPersistedSettings startupCfg;
+    LoadStartupSettings(startupSettingsPath, startupCfg);
 
     HWND hwnd = CreateWindowW(
         wc.lpszClassName,
         L"Muzeon — Парсер треков, поиск по тексту, нормалайзер и плеер",
         WS_OVERLAPPEDWINDOW,
-        100, 100, 1380, 860,
+        startupCfg.winX, startupCfg.winY, startupCfg.winW, startupCfg.winH,
         nullptr, nullptr, wc.hInstance, nullptr
     );
     if (bigIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
     if (smallIcon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
 
-    const BOOL darkTitle = ResolveDarkTheme(startupThemeMode) ? TRUE : FALSE;
+    RegisterHotKey(hwnd, kHotkeyMediaPlayPause, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE);
+    RegisterHotKey(hwnd, kHotkeyMediaNext, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK);
+    RegisterHotKey(hwnd, kHotkeyMediaPrev, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK);
+    RegisterHotKey(hwnd, kHotkeyMediaStop, MOD_NOREPEAT, VK_MEDIA_STOP);
+
+    const BOOL darkTitle = ResolveDarkTheme(startupCfg.themeMode) ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, 20, &darkTitle, sizeof(darkTitle));
-    if (ResolveEnglishLanguage(startupLangMode)) {
+    if (ResolveEnglishLanguage(startupCfg.langMode)) {
         UpdateMainWindowTitle(hwnd, true);
     }
 
@@ -2705,7 +3749,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
-    ShowWindow(hwnd, SW_SHOWDEFAULT);
+    ShowWindow(hwnd, startupCfg.winMaximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
     UpdateWindow(hwnd);
 
     IMGUI_CHECKVERSION();
@@ -2727,12 +3771,31 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
     if (!brandFont) brandFont = mainFont;
 
+    ImFontConfig lyricsFontCfg;
+    ImFont* lyricsFont = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 22.5f, &lyricsFontCfg, io.Fonts->GetGlyphRangesCyrillic());
+    if (!lyricsFont) lyricsFont = headingFont;
+    ImFontConfig lyricsBigFontCfg;
+    ImFont* lyricsBigFont = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 27.0f, &lyricsBigFontCfg, io.Fonts->GetGlyphRangesCyrillic());
+    if (!lyricsBigFont) lyricsBigFont = brandFont;
+
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
     AppState state;
-    state.themeMode = startupThemeMode;
-    state.langMode = startupLangMode;
+    state.fontHeading = headingFont;
+    state.fontLyrics = lyricsFont;
+    state.fontLyricsBig = lyricsBigFont;
+    state.themeMode = startupCfg.themeMode;
+    state.langMode = startupCfg.langMode;
+    state.winX = startupCfg.winX;
+    state.winY = startupCfg.winY;
+    state.winW = startupCfg.winW;
+    state.winH = startupCfg.winH;
+    state.winMaximized = startupCfg.winMaximized;
+    state.savedVolume = startupCfg.volume;
+    state.savedMuted = startupCfg.muted;
+    state.player.setVolume(startupCfg.volume);
+    state.player.setMuted(startupCfg.muted);
     state.defaultDownloadDir = GetDownloadsFolder() + L"\\Muzeon";
     state.settingsJsonPath = startupSettingsPath;
     state.favoritesJsonPath = localAppMuzeon + L"\\favorites.json";
@@ -2740,8 +3803,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (state.isEnglish) {
         state.statusMessage = "Ready to search (MP3 · Full Track)";
     }
-    state.appLogoTex = CreateTextureFromMemory(muzeon::kMuzeonIconPng, sizeof(muzeon::kMuzeonIconPng));
-    if (startupDownloadDir.empty() || !ApplySaveDirectory(state, startupDownloadDir, false)) {
+    state.appLogoTex = CreateTextureFromMemory(muzeon::kMuzeonIconPng, sizeof(muzeon::kMuzeonIconPng), 56);
+    if (startupCfg.downloadDir.empty() || !ApplySaveDirectory(state, startupCfg.downloadDir, false)) {
         ApplySaveDirectory(state, state.defaultDownloadDir, false);
     }
     snprintf(state.sanFolderBuf, sizeof(state.sanFolderBuf), "%s", WideToUtf8(state.downloadDir).c_str());
@@ -2788,6 +3851,46 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             if (msg.message == WM_QUIT) done = true;
         }
         if (done) break;
+
+        std::vector<int> mediaCmds;
+        {
+            std::lock_guard<std::mutex> lock(g_mediaCmdMutex);
+            if (!g_mediaCmdQueue.empty()) {
+                mediaCmds.swap(g_mediaCmdQueue);
+            }
+        }
+        for (int cmd : mediaCmds) {
+            if (cmd == kMediaCmdPlayPause) {
+                if (state.hasCurrentTrack) {
+                    state.player.togglePlayPause();
+                } else {
+                    PlayRelativeTrack(state, 1);
+                }
+            } else if (cmd == kMediaCmdPlay) {
+                if (state.hasCurrentTrack) {
+                    if (!state.player.isPlaying() && !state.player.isLoading()) {
+                        state.player.togglePlayPause();
+                    }
+                } else {
+                    PlayRelativeTrack(state, 1);
+                }
+            } else if (cmd == kMediaCmdPause) {
+                if (state.hasCurrentTrack && state.player.isPlaying()) {
+                    state.player.togglePlayPause();
+                }
+            } else if (cmd == kMediaCmdNext) {
+                PlayRelativeTrack(state, 1);
+            } else if (cmd == kMediaCmdPrev) {
+                PlayRelativeTrack(state, -1);
+            } else if (cmd == kMediaCmdStop) {
+                if (state.hasCurrentTrack) {
+                    if (state.player.isPlaying()) {
+                        state.player.togglePlayPause();
+                    }
+                    state.player.seekSeconds(0.0f);
+                }
+            }
+        }
 
         if (state.pendingApplyAppearance) {
             state.pendingApplyAppearance = false;
@@ -2838,6 +3941,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
         muzeon::TrackMetadata waveToPlay;
         bool runWavePlay = false;
+        int waveSkipDelta = 0;
+        int waveSkipBudget = 0;
         {
             std::lock_guard<std::mutex> lock(state.dataMutex);
             if (state.hasPendingWavePlay) {
@@ -2845,23 +3950,37 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 state.hasPendingWavePlay = false;
                 runWavePlay = true;
             }
+            if (state.pendingWaveSkipDelta != 0) {
+                waveSkipDelta = state.pendingWaveSkipDelta;
+                waveSkipBudget = state.pendingWaveSkipBudget;
+                state.pendingWaveSkipDelta = 0;
+                state.pendingWaveSkipBudget = 0;
+            }
         }
         if (runWavePlay) {
             PlayTrack(state, waveToPlay);
+        } else if (waveSkipDelta != 0 && waveSkipBudget > 0) {
+            PlayRelativeTrack(state, waveSkipDelta, waveSkipBudget);
         }
 
-        // Top Navigation Bar
+        // Top Navigation Bar (responsive flow wrapping so buttons & gear never clip on narrow windows)
         const float headerStartY = ImGui::GetCursorPosY();
-        float headerCurX = ImGui::GetCursorPosX();
+        const float headerStartX = ImGui::GetCursorPosX();
+        const float settingsBtnW = 38.0f;
+        const float rightFullX = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+        const float rightEdgeX = std::max(headerStartX + 40.0f, rightFullX - settingsBtnW);
+        float headerCurX = headerStartX;
+        float headerRowY = headerStartY;
+        int headerRowIdx = 0;
 
         if (state.appLogoTex) {
             const ImVec2 winPos = ImGui::GetWindowPos();
-            const ImVec2 iconMin(winPos.x + headerCurX, winPos.y + headerStartY + 5.0f);
+            const ImVec2 iconMin(std::round(winPos.x + headerCurX), std::round(winPos.y + headerRowY + 5.0f));
             const ImVec2 iconMax(iconMin.x + 28.0f, iconMin.y + 28.0f);
-            ImGui::GetWindowDrawList()->AddImageRounded(
+            ImGui::GetWindowDrawList()->AddImage(
                 reinterpret_cast<ImTextureID>(state.appLogoTex),
                 iconMin, iconMax, ImVec2(0, 0), ImVec2(1, 1),
-                IM_COL32(255, 255, 255, 255), 6.0f
+                IM_COL32(255, 255, 255, 255)
             );
             headerCurX += 36.0f;
         }
@@ -2870,7 +3989,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         const ImVec2 logoSize = ImGui::CalcTextSize("MUZEON");
         const float logoMidOffset = GetCapGlyphMidOffset('M');
         const float logoOffsetY = std::floor(19.0f - logoMidOffset + 0.5f);
-        ImGui::SetCursorPos(ImVec2(headerCurX, headerStartY + logoOffsetY));
+        ImGui::SetCursorPos(ImVec2(headerCurX, headerRowY + logoOffsetY));
         const ImVec4 logoColor = state.isDarkTheme
             ? ImVec4(0.95f, 0.98f, 0.96f, 1.0f)
             : ImVec4(0.067f, 0.094f, 0.153f, 1.0f);
@@ -2894,7 +4013,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             T(en, "Конвертер##tab_conv", "Converter##tab_conv")
         };
         for (int i = 0; i < 7; ++i) {
-            ImGui::SetCursorPos(ImVec2(headerCurX, headerStartY));
+            const float btnW = CalcCenteredButtonWidth(tabLabels[i]);
+            const float rowLimitX = (headerRowIdx == 0) ? (rightEdgeX - 10.0f) : rightFullX;
+            if (headerCurX > headerStartX + 4.0f && headerCurX + btnW > rowLimitX) {
+                ++headerRowIdx;
+                headerRowY += 44.0f;
+                headerCurX = headerStartX;
+            }
+            ImGui::SetCursorPos(ImVec2(headerCurX, headerRowY));
             const bool active = (state.activeTab == i);
             if (active) {
                 PushAccentButtonColors();
@@ -2913,17 +4039,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             headerCurX += ImGui::GetItemRectSize().x + 8.0f;
         }
 
-        const float settingsBtnW = 38.0f;
-        const float rightEdgeX = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - settingsBtnW;
-        const float statusX = headerCurX + 6.0f;
-        const float maxStatusW = rightEdgeX - statusX - 14.0f;
-        if (maxStatusW > 45.0f) {
-            const std::string singleStatus = "| " + EllipsizeUtf8ToWidth(statusCopy, std::max(20.0f, maxStatusW - 14.0f));
-            const float statusMidOffset = GetCapGlyphMidOffset(0x041F);
-            ImGui::SetCursorPos(ImVec2(statusX, headerStartY + std::floor(19.0f - statusMidOffset + 0.5f)));
+        float afterHeaderY = headerRowY + 46.0f;
+        const float statusRowLimitX = (headerRowIdx == 0) ? (rightEdgeX - 10.0f) : rightFullX;
+        const float availStatusOnSameRow = statusRowLimitX - (headerCurX + 6.0f);
+        const float statusMidOffset = GetCapGlyphMidOffset(0x041F);
+        if (availStatusOnSameRow >= 130.0f) {
+            const std::string singleStatus = "| " + EllipsizeUtf8ToWidth(statusCopy, std::max(20.0f, availStatusOnSameRow - 14.0f));
+            ImGui::SetCursorPos(ImVec2(headerCurX + 6.0f, headerRowY + std::floor(19.0f - statusMidOffset + 0.5f)));
             ImGui::TextDisabled("%s", singleStatus.c_str());
+        } else {
+            const float fullStatusW = std::max(60.0f, rightFullX - headerStartX - 12.0f);
+            const std::string singleStatus = EllipsizeUtf8ToWidth(statusCopy, fullStatusW);
+            ImGui::SetCursorPos(ImVec2(headerStartX, headerRowY + 42.0f));
+            ImGui::TextDisabled("%s", singleStatus.c_str());
+            afterHeaderY = headerRowY + 68.0f;
         }
 
+        // Settings gear button always stays pinned top-right
         ImGui::SetCursorPos(ImVec2(rightEdgeX, headerStartY));
         PushSecondaryButtonColors(state.isDarkTheme);
         if (CenteredButton("##open_settings", ImVec2(settingsBtnW, 38.0f))) {
@@ -2948,11 +4080,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         ImGui::PopStyleColor(4);
 
-        ImGui::SetCursorPosY(headerStartY + 46.0f);
+        ImGui::SetCursorPos(ImVec2(headerStartX, afterHeaderY));
         ImGui::Separator();
 
-        if (state.hasCurrentTrack && !state.player.isLoading() && state.player.hasEnded()) {
-            PlayRelativeTrack(state, 1);
+        if (state.hasCurrentTrack && !state.player.isLoading()) {
+            if (state.player.hasEnded()) {
+                PlayRelativeTrack(state, 1);
+            } else if (state.currentTrack.source == "wave" &&
+                       !state.player.isPlaying() &&
+                       !state.player.getLastError().empty() &&
+                       state.lastAutoSkippedWaveId != state.currentTrack.id) {
+                {
+                    std::lock_guard<std::mutex> lock(state.dataMutex);
+                    state.lastAutoSkippedWaveId = state.currentTrack.id;
+                    for (auto& wt : state.waveTracks) {
+                        if (wt.id == state.currentTrack.id) {
+                            wt.waveResolveState = -1;
+                            wt.streamUrl.clear();
+                            break;
+                        }
+                    }
+                    state.statusMessage = std::string(T(en,
+                        "Поток недоступен, пропуск: ",
+                        "Stream unavailable, skipping: ")) + state.currentTrack.artist + " — " + state.currentTrack.title;
+                }
+                PlayRelativeTrack(state, 1, 12);
+            }
         }
 
         const float playerReserve = state.hasCurrentTrack ? 104.0f : 0.0f;
@@ -2965,17 +4118,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         const int activeSortMode = state.showTableFilter ? state.tableSortMode : 0;
 
         if (state.activeTab == 0) {
-            // Search & Mode Controls
-            ImGui::SetNextItemWidth(270.0f);
+            // Search & Mode Controls (responsive wrap)
+            const float availSearchRow = ImGui::GetContentRegionAvail().x;
+            const float searchBoxW = std::clamp(availSearchRow - 98.0f, 140.0f, 270.0f);
+            ImGui::SetNextItemWidth(searchBoxW);
             if (ImGui::InputText("##search", state.searchBuf, sizeof(state.searchBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
                 TriggerSearch(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(86.0f);
             PushAccentButtonColors();
             if (CenteredButton(T(en, "Найти##btn_search", "Search##btn_search"), ImVec2(86.0f, 38.0f))) TriggerSearch(state);
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
 
+            WrapSameLine(126.0f);
             const bool isFull = (state.searchMode == muzeon::SearchMode::FullTrack);
             if (isFull) PushAccentButtonColors();
             else PushSecondaryButtonColors(state.isDarkTheme);
@@ -2986,7 +4141,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::PopStyleColor(4);
 
-            ImGui::SameLine();
+            WrapSameLine(142.0f);
             if (!isFull) PushAccentButtonColors();
             else PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Превью (30 сек)##mode_prev", "Preview (30s)##mode_prev"), ImVec2(142.0f, 38.0f))) {
@@ -2996,7 +4151,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::PopStyleColor(4);
 
-            ImGui::SameLine();
+            const float toggleW = ImGui::CalcTextSize(T(en, "Треки", "Tracks")).x +
+                                  ImGui::CalcTextSize(T(en, "Альбомы", "Albums")).x + 84.0f;
+            WrapSameLine(toggleW);
             bool isAlbumsMode = (state.entityMode == muzeon::EntityMode::Albums);
             if (DrawTracksAlbumsToggle(state, isAlbumsMode)) {
                 state.entityMode = isAlbumsMode ? muzeon::EntityMode::Albums : muzeon::EntityMode::Tracks;
@@ -3004,7 +4161,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
 
             if (state.entityMode == muzeon::EntityMode::Tracks) {
-                ImGui::SameLine();
+                WrapSameLine(94.0f);
                 const char* fmtItemsRu[] = { "Все", "MP3", "M4A", "FLAC", "WAV", "OGG" };
                 const char* fmtItemsEn[] = { "All", "MP3", "M4A", "FLAC", "WAV", "OGG" };
                 if (CenteredComboBox("##fmt", &state.formatIdx, en ? fmtItemsEn : fmtItemsRu, 6, ImVec2(94.0f, 38.0f), state.isDarkTheme)) {
@@ -3014,13 +4171,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                     ImGui::SetTooltip("%s", T(en, "Фильтр формата аудиофайлов", "Audio file format filter"));
                 }
             }
-            ImGui::SameLine();
+            WrapSameLine(132.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Открыть папку##open_dl", "Open Folder##open_dl"), ImVec2(132.0f, 38.0f))) {
                 OpenFolderInExplorer(state.downloadDir);
             }
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
+            WrapSameLine(118.0f);
             DrawSortToggleButton(state);
 
             std::vector<muzeon::TrackMetadata> tracksSnapshot;
@@ -3037,7 +4194,58 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
                 const float resultsH = std::max(140.0f, ImGui::GetContentRegionAvail().y - playerReserve);
                 ImGui::BeginChild("ResultsPane", ImVec2(0, resultsH), true);
-                if (ImGui::BeginTable("TracksTable", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                const float paneAvailW = ImGui::GetContentRegionAvail().x;
+                if (paneAvailW < 660.0f) {
+                    for (size_t rowPos = 0; rowPos < visibleIdx.size(); ++rowPos) {
+                        const size_t i = visibleIdx[rowPos];
+                        const auto& t = tracksSnapshot[i];
+                        const bool isThisTrack = state.hasCurrentTrack &&
+                                                 (activePlayingId == t.id) &&
+                                                 (activeStreamUrl == t.streamUrl);
+                        const bool isCurrentPlaying = isThisTrack && playerPlaying;
+                        const bool isFav = IsTrackFavorite(favoritesSnapshot, t);
+                        ImGui::PushID(static_cast<int>(i));
+
+                        ImGui::PushTextWrapPos(0.0f);
+                        ImGui::TextUnformatted((t.artist + " — " + t.title).c_str());
+                        ImGui::TextDisabled("%s · %s · %s", t.format.c_str(), FormatDurationCol(t.durationSec).c_str(), t.sourceLabel.c_str());
+                        ImGui::PopTextWrapPos();
+
+                        {
+                            const ImVec2 hPos = ImGui::GetCursorScreenPos();
+                            PushSecondaryButtonColors(state.isDarkTheme);
+                            if (CenteredButton("##fav_c", ImVec2(38.0f, 34.0f))) ToggleFavorite(state, t);
+                            ImGui::PopStyleColor(4);
+                            const ImU32 heartCol = isFav
+                                ? IM_COL32(18, 212, 0, 255)
+                                : (state.isDarkTheme ? IM_COL32(158, 172, 178, 255) : IM_COL32(95, 108, 118, 255));
+                            DrawHeartIcon(ImGui::GetWindowDrawList(), ImVec2(hPos.x + 19.0f, hPos.y + 16.0f), 8.2f, isFav, heartCol);
+                        }
+                        WrapSameLine(98.0f);
+                        if (isCurrentPlaying) PushAccentButtonColors();
+                        else PushSecondaryButtonColors(state.isDarkTheme);
+                        if (CenteredButton(isCurrentPlaying ? T(en, "Пауза##play_c", "Pause##play_c") : T(en, "Слушать##play_c", "Play##play_c"), ImVec2(98.0f, 34.0f))) {
+                            if (isThisTrack) state.player.togglePlayPause();
+                            else PlayTrack(state, t);
+                        }
+                        ImGui::PopStyleColor(4);
+                        WrapSameLine(104.0f);
+                        PushAccentButtonColors();
+                        if (CenteredButton(T(en, "Скачать##dl_c", "Download##dl_c"), ImVec2(104.0f, 34.0f))) {
+                            DownloadTrackToDir(state, t, state.downloadDir, false);
+                        }
+                        ImGui::PopStyleColor(4);
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+                        ImGui::PopID();
+                    }
+                } else if (ImGui::BeginTable(
+                               "TracksTable",
+                               5,
+                               ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                               ImVec2(0.0f, 0.0f),
+                               (paneAvailW < 790.0f) ? 790.0f : 0.0f)) {
                     ImGui::TableSetupColumn(T(en, "Трек и метаданные", "Track & Metadata"), ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableSetupColumn(T(en, "Формат", "Format"), ImGuiTableColumnFlags_WidthFixed, 76.0f);
                     ImGui::TableSetupColumn(T(en, "Время", "Duration"), ImGuiTableColumnFlags_WidthFixed, 72.0f);
@@ -3143,7 +4351,98 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
                 const float resultsH = std::max(140.0f, ImGui::GetContentRegionAvail().y - playerReserve);
                 ImGui::BeginChild("ResultsPane", ImVec2(0, resultsH), true);
-                if (ImGui::BeginTable("AlbumsTable", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                const float paneAvailW = ImGui::GetContentRegionAvail().x;
+                if (paneAvailW < 660.0f) {
+                    for (size_t rowPos = 0; rowPos < visibleAlbumIdx.size(); ++rowPos) {
+                        const size_t i = visibleAlbumIdx[rowPos];
+                        const auto& alb = albumsSnapshot[i];
+                        ImGui::PushID(static_cast<int>(i));
+
+                        ImGui::PushTextWrapPos(0.0f);
+                        ImGui::TextUnformatted((alb.artist + " — " + alb.title).c_str());
+                        ImGui::TextDisabled(T(en, "Треков: %d · %s · %s", "Tracks: %d · %s · %s"),
+                            alb.trackCount, alb.formatsSummary.c_str(), alb.sourceLabel.c_str());
+                        ImGui::PopTextWrapPos();
+
+                        const float zipW = std::min(195.0f, std::max(120.0f, paneAvailW));
+                        PushAccentButtonColors();
+                        if (CenteredButton(T(en, "Скачать альбом + ZIP##alb_zip_c", "Download Album + ZIP##alb_zip_c"), ImVec2(zipW, 34.0f))) {
+                            auto ctrl = state.searchCtrl;
+                            const std::wstring dlDir = state.downloadDir;
+                            const bool engAlb = state.isEnglish;
+                            std::thread([&state, ctrl, alb, dlDir, engAlb]() {
+                                std::string msg;
+                                muzeon::TagWriter::downloadAlbumToFolderAndZip(alb, dlDir, true, msg, engAlb);
+                                std::lock_guard<std::mutex> guardLock(ctrl->m);
+                                if (ctrl->destroyed || ctrl->shuttingDown.load()) return;
+                                std::lock_guard<std::mutex> l(state.dataMutex);
+                                state.statusMessage = msg;
+                            }).detach();
+                        }
+                        ImGui::PopStyleColor(4);
+                        WrapSameLine(145.0f);
+                        PushSecondaryButtonColors(state.isDarkTheme);
+                        if (CenteredButton(alb.expanded ? T(en, "Скрыть треки##alb_exp_c", "Hide Tracks##alb_exp_c") : T(en, "Открыть треки##alb_exp_c", "Show Tracks##alb_exp_c"), ImVec2(145.0f, 34.0f))) {
+                            std::lock_guard<std::mutex> l(state.dataMutex);
+                            if (i < state.albums.size()) state.albums[i].expanded = !state.albums[i].expanded;
+                        }
+                        ImGui::PopStyleColor(4);
+
+                        if (alb.expanded) {
+                            ImGui::Indent(14.0f);
+                            for (size_t j = 0; j < alb.tracks.size(); ++j) {
+                                const auto& t = alb.tracks[j];
+                                const bool isThisTrack = state.hasCurrentTrack &&
+                                                         (activePlayingId == t.id) &&
+                                                         (activeStreamUrl == t.streamUrl);
+                                const bool isCurrentPlaying = isThisTrack && playerPlaying;
+                                const bool isFav = IsTrackFavorite(favoritesSnapshot, t);
+                                ImGui::PushID(static_cast<int>(j));
+                                char idxBuf[16]{};
+                                snprintf(idxBuf, sizeof(idxBuf), "%02d. ", static_cast<int>(j + 1));
+                                ImGui::PushTextWrapPos(0.0f);
+                                ImGui::TextDisabled("%s%s — %s (%s · %s)",
+                                    idxBuf, t.artist.c_str(), t.title.c_str(), t.format.c_str(), FormatDurationCol(t.durationSec).c_str());
+                                ImGui::PopTextWrapPos();
+                                {
+                                    const ImVec2 hPos = ImGui::GetCursorScreenPos();
+                                    PushSecondaryButtonColors(state.isDarkTheme);
+                                    if (CenteredButton("##albfav_c", ImVec2(36.0f, 30.0f))) ToggleFavorite(state, t);
+                                    ImGui::PopStyleColor(4);
+                                    const ImU32 heartCol = isFav
+                                        ? IM_COL32(18, 212, 0, 255)
+                                        : (state.isDarkTheme ? IM_COL32(158, 172, 178, 255) : IM_COL32(95, 108, 118, 255));
+                                    DrawHeartIcon(ImGui::GetWindowDrawList(), ImVec2(hPos.x + 18.0f, hPos.y + 14.5f), 7.2f, isFav, heartCol);
+                                }
+                                WrapSameLine(96.0f);
+                                if (isCurrentPlaying) PushAccentButtonColors();
+                                else PushSecondaryButtonColors(state.isDarkTheme);
+                                if (CenteredButton(isCurrentPlaying ? T(en, "Пауза##aplay_c", "Pause##aplay_c") : T(en, "Слушать##aplay_c", "Play##aplay_c"), ImVec2(96.0f, 30.0f))) {
+                                    if (isThisTrack) state.player.togglePlayPause();
+                                    else PlayTrack(state, t);
+                                }
+                                ImGui::PopStyleColor(4);
+                                WrapSameLine(102.0f);
+                                PushAccentButtonColors();
+                                if (CenteredButton(T(en, "Скачать##adl_c", "Download##adl_c"), ImVec2(102.0f, 30.0f))) {
+                                    DownloadTrackToDir(state, t, state.downloadDir, false);
+                                }
+                                ImGui::PopStyleColor(4);
+                                ImGui::PopID();
+                            }
+                            ImGui::Unindent(14.0f);
+                        }
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+                        ImGui::PopID();
+                    }
+                } else if (ImGui::BeginTable(
+                               "AlbumsTable",
+                               5,
+                               ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                               ImVec2(0.0f, 0.0f),
+                               (paneAvailW < 940.0f) ? 940.0f : 0.0f)) {
                     ImGui::TableSetupColumn(T(en, "Альбом и исполнитель", "Album & Artist"), ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableSetupColumn(T(en, "Треков", "Tracks"), ImGuiTableColumnFlags_WidthFixed, 76.0f);
                     ImGui::TableSetupColumn(T(en, "Формат", "Format"), ImGuiTableColumnFlags_WidthFixed, 96.0f);
@@ -3274,15 +4573,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             const std::string dlBtnText = dlBusy
                 ? T(en, "Скачивание...##fav_dl", "Downloading...##fav_dl")
                 : (T(en, "Скачать выбранные (", "Download Selected (") + std::to_string(downloadableSelectedCount) + ")##fav_dl");
-            if (CenteredButton(dlBtnText.c_str(), ImVec2(212.0f, 38.0f)) && !dlBusy) {
+            const float dlBtnW = std::min(212.0f, std::max(120.0f, ImGui::GetContentRegionAvail().x));
+            if (CenteredButton(dlBtnText.c_str(), ImVec2(dlBtnW, 38.0f)) && !dlBusy) {
                 DownloadSelectedFavorites(state);
             }
             ImGui::PopStyleColor(4);
 
-            ImGui::SameLine();
+            WrapSameLine(185.0f);
             ImGui::Checkbox(T(en, "Пропускать скачанные##skip_fav", "Skip downloaded##skip_fav"), &state.skipDownloadedFavorites);
 
-            ImGui::SameLine();
+            WrapSameLine(168.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Выбрать нескачанные##sel_pend", "Select Pending##sel_pend"), ImVec2(168.0f, 38.0f))) {
                 {
@@ -3291,7 +4591,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 }
                 SaveFavorites(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(108.0f);
             if (CenteredButton(T(en, "Выбрать все##fav_all", "Select All##fav_all"), ImVec2(108.0f, 38.0f))) {
                 {
                     std::lock_guard<std::mutex> lock(state.dataMutex);
@@ -3299,7 +4599,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 }
                 SaveFavorites(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(106.0f);
             if (CenteredButton(T(en, "Снять все##fav_none", "Deselect All##fav_none"), ImVec2(106.0f, 38.0f))) {
                 {
                     std::lock_guard<std::mutex> lock(state.dataMutex);
@@ -3307,11 +4607,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 }
                 SaveFavorites(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(166.0f);
             if (CenteredButton(T(en, "Открыть Избранное##open_fav", "Open Favorites##open_fav"), ImVec2(166.0f, 38.0f))) {
                 OpenFolderInExplorer(state.favoritesDir);
             }
-            ImGui::SameLine();
+            WrapSameLine(90.0f);
             if (CenteredButton(T(en, "Очистить##clr_fav", "Clear##clr_fav"), ImVec2(90.0f, 38.0f))) {
                 {
                     std::lock_guard<std::mutex> lock(state.dataMutex);
@@ -3322,27 +4622,93 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 favoritesSnapshot.clear();
             }
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
+            WrapSameLine(118.0f);
             DrawSortToggleButton(state);
 
             const auto visibleFavIdx = BuildFilteredSortedTrackIndices(favoritesSnapshot, activeFilterTokens, activeSortMode, true);
             DrawSortFilterBar(state, visibleFavIdx.size(), favoritesSnapshot.size(), true);
 
             const std::string favDirDisplay = WideToUtf8(state.favoritesDir);
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled(
                 T(en, "Папка загрузки: %s · Всего в избранном: %zu · Отмечено: %d",
                       "Save folder: %s · Total in Favorites: %zu · Selected: %d"),
                 favDirDisplay.c_str(), favoritesSnapshot.size(), selectedCount
             );
+            ImGui::PopTextWrapPos();
 
             const float favPaneH = std::max(140.0f, ImGui::GetContentRegionAvail().y - playerReserve);
             ImGui::BeginChild("FavoritesPane", ImVec2(0, favPaneH), true);
+            const float favAvailW = ImGui::GetContentRegionAvail().x;
             if (favoritesSnapshot.empty()) {
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 24.0f);
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", T(en,
                     "В избранном пока нет треков. Нажмите на иконку сердца рядом с любым треком, чтобы быстро скачать их позже в папку Избранное.",
                     "No favorite tracks yet. Click the heart icon next to any track to queue and download them later into the Favorites folder."));
-            } else if (ImGui::BeginTable("FavoritesTable", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                ImGui::PopTextWrapPos();
+            } else if (favAvailW < 660.0f) {
+                for (size_t rowPos = 0; rowPos < visibleFavIdx.size(); ++rowPos) {
+                    const size_t i = visibleFavIdx[rowPos];
+                    const auto& t = favoritesSnapshot[i];
+                    const bool isThisTrack = state.hasCurrentTrack &&
+                                             (activePlayingId == t.id) &&
+                                             (activeStreamUrl == t.streamUrl);
+                    const bool isCurrentPlaying = isThisTrack && playerPlaying;
+                    const ImVec4 okCol = state.isDarkTheme
+                        ? ImVec4(0.071f, 0.780f, 0.000f, 1.0f)
+                        : ImVec4(0.039f, 0.560f, 0.000f, 1.0f);
+                    ImGui::PushID(static_cast<int>(i));
+
+                    bool sel = t.selected;
+                    if (ImGui::Checkbox("##sel_c", &sel)) {
+                        {
+                            std::lock_guard<std::mutex> lock(state.dataMutex);
+                            if (i < state.favorites.size()) state.favorites[i].selected = sel;
+                        }
+                        SaveFavorites(state);
+                    }
+                    ImGui::SameLine();
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted((t.artist + " — " + t.title).c_str());
+                    if (t.isDownloaded) {
+                        ImGui::TextColored(okCol, "%s · %s · %s", t.format.c_str(), T(en, "Скачано", "Downloaded"), t.sourceLabel.c_str());
+                    } else {
+                        ImGui::TextDisabled("%s · %s · %s", t.format.c_str(), T(en, "Не скачано", "Not downloaded"), t.sourceLabel.c_str());
+                    }
+                    ImGui::PopTextWrapPos();
+
+                    if (isCurrentPlaying) PushAccentButtonColors();
+                    else PushSecondaryButtonColors(state.isDarkTheme);
+                    if (CenteredButton(isCurrentPlaying ? T(en, "Пауза##fplay_c", "Pause##fplay_c") : T(en, "Слушать##fplay_c", "Play##fplay_c"), ImVec2(90.0f, 34.0f))) {
+                        if (isThisTrack) state.player.togglePlayPause();
+                        else PlayTrack(state, t);
+                    }
+                    ImGui::PopStyleColor(4);
+                    WrapSameLine(110.0f);
+                    if (t.isDownloaded) PushSecondaryButtonColors(state.isDarkTheme);
+                    else PushAccentButtonColors();
+                    if (CenteredButton(t.isDownloaded ? T(en, "Повторно##fdl_c", "Re-download##fdl_c") : T(en, "Скачать##fdl_c", "Download##fdl_c"), ImVec2(110.0f, 34.0f))) {
+                        DownloadTrackToDir(state, t, state.favoritesDir, true);
+                    }
+                    ImGui::PopStyleColor(4);
+                    WrapSameLine(76.0f);
+                    PushSecondaryButtonColors(state.isDarkTheme);
+                    if (CenteredButton(T(en, "Убрать##frem_c", "Remove##frem_c"), ImVec2(76.0f, 34.0f))) {
+                        ToggleFavorite(state, t);
+                    }
+                    ImGui::PopStyleColor(4);
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::PopID();
+                }
+            } else if (ImGui::BeginTable(
+                           "FavoritesTable",
+                           7,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                           ImVec2(0.0f, 0.0f),
+                           (favAvailW < 960.0f) ? 960.0f : 0.0f)) {
                 ImGui::TableSetupColumn(T(en, "Выбор", "Sel"), ImGuiTableColumnFlags_WidthFixed, 54.0f);
                 ImGui::TableSetupColumn(T(en, "Трек и метаданные", "Track & Metadata"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Очищенное имя файла", "Clean Filename"), ImGuiTableColumnFlags_WidthStretch);
@@ -3440,20 +4806,29 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
 
             const char* waveRegionsRu[] = {
-                "Shazam Мир (Top 200)",
-                "Shazam Россия (Top 200)",
-                "Shazam США (Top 200)"
+                "Shazam — Мир (Top 200)",
+                "Shazam — Россия (Top 200)",
+                "Shazam — США (Top 200)",
+                "Apple Music — Мир (Top 200)",
+                "Apple Music — Америка (Top 200)",
+                "Apple Music — Европа (Top 200)",
+                "Apple Music — Россия (Top 200)"
             };
             const char* waveRegionsEn[] = {
-                "Shazam World (Top 200)",
-                "Shazam Russia (Top 200)",
-                "Shazam USA (Top 200)"
+                "Shazam — World (Top 200)",
+                "Shazam — Russia (Top 200)",
+                "Shazam — USA (Top 200)",
+                "Apple Music — World (Top 200)",
+                "Apple Music — America (Top 200)",
+                "Apple Music — Europe (Top 200)",
+                "Apple Music — Russia (Top 200)"
             };
-            if (CenteredComboBox("##wave_region", &state.waveRegionIdx, en ? waveRegionsEn : waveRegionsRu, 3, ImVec2(228.0f, 38.0f), state.isDarkTheme)) {
+            const float waveComboW = std::min(266.0f, std::max(160.0f, ImGui::GetContentRegionAvail().x));
+            if (CenteredComboBox("##wave_region", &state.waveRegionIdx, en ? waveRegionsEn : waveRegionsRu, 7, ImVec2(waveComboW, 38.0f), state.isDarkTheme)) {
                 TriggerWaveLoad(state);
             }
 
-            ImGui::SameLine();
+            WrapSameLine(158.0f);
             PushAccentButtonColors();
             const bool waveBusy = state.isWaveBusy.load();
             if (CenteredButton(waveBusy ? T(en, "Загрузка...##wave_ref", "Loading...##wave_ref") : T(en, "Обновить волну##wave_ref", "Refresh Wave##wave_ref"), ImVec2(158.0f, 38.0f)) && !waveBusy) {
@@ -3461,39 +4836,120 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::PopStyleColor(4);
 
-            ImGui::SameLine();
+            WrapSameLine(174.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             const bool waveBatchBusy = state.isWaveBatchResolving.load();
             if (CenteredButton(waveBatchBusy ? T(en, "Поиск полных...##wave_batch", "Resolving...##wave_batch") : T(en, "Найти полные (+20)##wave_batch", "Find Full (+20)##wave_batch"), ImVec2(174.0f, 38.0f)) && !waveBusy && !waveBatchBusy) {
                 StartWaveBackgroundPreResolve(state, state.waveGenSeq.load(), 20);
             }
-            ImGui::SameLine();
+            WrapSameLine(138.0f);
             if (CenteredButton(T(en, "Открыть папку##wave_open", "Open Folder##wave_open"), ImVec2(138.0f, 38.0f))) {
                 OpenFolderInExplorer(state.downloadDir);
             }
             ImGui::PopStyleColor(4);
 
-            ImGui::SameLine();
+            WrapSameLine(118.0f);
             DrawSortToggleButton(state);
 
             const auto visibleWaveIdx = BuildFilteredSortedTrackIndices(waveSnapshot, activeFilterTokens, activeSortMode, false);
             DrawSortFilterBar(state, visibleWaveIdx.size(), waveSnapshot.size(), true);
 
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled(
-                T(en, "Чарт Shazam Top 200 · Автопоиск полных версий без 30-сек тизеров (готово %d из %zu)",
-                      "Shazam Top 200 Chart · Auto matching full tracks (no 30s teasers) · Ready %d of %zu"),
+                T(en, "Чарт Shazam / Apple Music Top 200 · Автопоиск полных версий без 30-сек тизеров (готово %d из %zu)",
+                      "Shazam / Apple Music Top 200 Chart · Auto matching full tracks (no 30s teasers) · Ready %d of %zu"),
                 resolvedWaveCount, waveSnapshot.size()
             );
+            ImGui::PopTextWrapPos();
 
             const float wavePaneH = std::max(140.0f, ImGui::GetContentRegionAvail().y - playerReserve);
             ImGui::BeginChild("WavePane", ImVec2(0, wavePaneH), true);
+            const float waveAvailW = ImGui::GetContentRegionAvail().x;
             if (waveSnapshot.empty()) {
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 24.0f);
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", waveBusy
-                    ? T(en, "Загрузка чарта Shazam Top 200...", "Loading Shazam Top 200 chart...")
+                    ? T(en, "Загрузка чарта Волны...", "Loading Wave chart...")
                     : T(en, "Нажмите «Обновить волну», чтобы загрузить актуальный чарт треков и подобрать полные версии.",
                             "Click «Refresh Wave» to load the live chart and match full tracks."));
-            } else if (ImGui::BeginTable("WaveTable", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                ImGui::PopTextWrapPos();
+            } else if (waveAvailW < 660.0f) {
+                const ImVec4 okCol = state.isDarkTheme
+                    ? ImVec4(0.18f, 0.86f, 0.28f, 1.0f)
+                    : ImVec4(0.04f, 0.55f, 0.08f, 1.0f);
+                const ImVec4 warnCol = state.isDarkTheme
+                    ? ImVec4(0.95f, 0.72f, 0.22f, 1.0f)
+                    : ImVec4(0.75f, 0.45f, 0.04f, 1.0f);
+                for (size_t rowPos = 0; rowPos < visibleWaveIdx.size(); ++rowPos) {
+                    const size_t i = visibleWaveIdx[rowPos];
+                    const auto& t = waveSnapshot[i];
+                    const bool isResolved = !t.streamUrl.empty();
+                    const bool isResolving = (t.waveResolveState == 1);
+                    const bool isNotFound = (t.waveResolveState == -1 && !isResolved);
+                    const bool isThisTrack = state.hasCurrentTrack &&
+                                             (activePlayingId == t.id) &&
+                                             (!t.streamUrl.empty() && activeStreamUrl == t.streamUrl);
+                    const bool isCurrentPlaying = isThisTrack && playerPlaying;
+                    const bool isFav = isResolved && IsTrackFavorite(favoritesSnapshot, t);
+                    ImGui::PushID(static_cast<int>(i));
+
+                    const int rankNum = (t.chartRank > 0) ? t.chartRank : static_cast<int>(i + 1);
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted(("#" + std::to_string(rankNum) + "  " + t.artist + " — " + t.title).c_str());
+                    if (isResolved) {
+                        ImGui::TextColored(okCol, "%s · %s", FormatDurationCol(t.durationSec).c_str(), t.sourceLabel.c_str());
+                    } else if (isResolving) {
+                        ImGui::TextColored(warnCol, "%s · %s", FormatDurationCol(t.durationSec).c_str(), T(en, "Поиск полной...", "Finding full..."));
+                    } else if (isNotFound) {
+                        ImGui::TextDisabled("%s · %s", FormatDurationCol(t.durationSec).c_str(), T(en, "Пропущен (не найден)", "Skipped (not found)"));
+                    } else {
+                        ImGui::TextDisabled("%s · %s", FormatDurationCol(t.durationSec).c_str(), T(en, "Нажмите для поиска", "Click to resolve"));
+                    }
+                    ImGui::PopTextWrapPos();
+
+                    {
+                        const ImVec2 hPos = ImGui::GetCursorScreenPos();
+                        PushSecondaryButtonColors(state.isDarkTheme);
+                        if (CenteredButton("##wfav_c", ImVec2(38.0f, 34.0f))) {
+                            if (isResolved) ToggleFavorite(state, t);
+                            else if (!isResolving) ResolveWaveTrackAsync(state, t.id, WaveTrackAction::Favorite);
+                        }
+                        ImGui::PopStyleColor(4);
+                        const ImU32 heartCol = isFav
+                            ? IM_COL32(18, 212, 0, 255)
+                            : (state.isDarkTheme ? IM_COL32(158, 172, 178, 255) : IM_COL32(95, 108, 118, 255));
+                        DrawHeartIcon(ImGui::GetWindowDrawList(), ImVec2(hPos.x + 19.0f, hPos.y + 16.0f), 8.2f, isFav, heartCol);
+                    }
+                    WrapSameLine(98.0f);
+                    if (isCurrentPlaying) PushAccentButtonColors();
+                    else PushSecondaryButtonColors(state.isDarkTheme);
+                    const char* playBtnText = isResolving
+                        ? T(en, "Поиск...##wplay_c", "Finding...##wplay_c")
+                        : (isCurrentPlaying ? T(en, "Пауза##wplay_c", "Pause##wplay_c") : T(en, "Слушать##wplay_c", "Play##wplay_c"));
+                    if (CenteredButton(playBtnText, ImVec2(98.0f, 34.0f)) && !isResolving) {
+                        if (isThisTrack) state.player.togglePlayPause();
+                        else if (isResolved) PlayTrack(state, t);
+                        else ResolveWaveTrackAsync(state, t.id, WaveTrackAction::Play);
+                    }
+                    ImGui::PopStyleColor(4);
+                    WrapSameLine(104.0f);
+                    PushAccentButtonColors();
+                    if (CenteredButton(T(en, "Скачать##wdl_c", "Download##wdl_c"), ImVec2(104.0f, 34.0f)) && !isResolving) {
+                        if (isResolved) DownloadTrackToDir(state, t, state.downloadDir, false);
+                        else ResolveWaveTrackAsync(state, t.id, WaveTrackAction::Download);
+                    }
+                    ImGui::PopStyleColor(4);
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::PopID();
+                }
+            } else if (ImGui::BeginTable(
+                           "WaveTable",
+                           5,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                           ImVec2(0.0f, 0.0f),
+                           (waveAvailW < 820.0f) ? 820.0f : 0.0f)) {
                 ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 46.0f);
                 ImGui::TableSetupColumn(T(en, "Трек и метаданные", "Track & Metadata"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Время", "Duration"), ImGuiTableColumnFlags_WidthFixed, 70.0f);
@@ -3540,7 +4996,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                     } else if (isResolving) {
                         SelectableCellText("##wsrc", T(en, "Поиск полной...", "Finding full..."), &warnCol);
                     } else if (isNotFound) {
-                        SelectableCellText("##wsrc", T(en, "Не найдена (повтор)", "Not found (retry)"), &mutedCol);
+                        SelectableCellText("##wsrc", T(en, "Пропущен (не найден)", "Skipped (not found)"), &mutedCol);
                     } else {
                         SelectableCellText("##wsrc", T(en, "Нажмите для поиска", "Click to resolve"), &mutedCol);
                     }
@@ -3602,11 +5058,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::EndChild();
         } else if (state.activeTab == 3) {
-            // Lyrics Search Tab
-            ImGui::BeginChild("LyricsInputCard", ImVec2(0, 196.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            // Lyrics Search Tab (responsive auto-height top card)
+            static float s_lyricsCardH = 196.0f;
+            ImGui::BeginChild("LyricsInputCard", ImVec2(0, s_lyricsCardH), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextUnformatted(T(en,
                 "Поиск трека по тексту песни (Genius, LRCLib и открытые базы текстов):",
                 "Find song by lyrics (Genius, LRCLib and open lyrics databases):"));
+            ImGui::PopTextWrapPos();
             ImGui::InputTextMultiline(
                 "##lyrics",
                 state.lyricsBuf,
@@ -3616,11 +5075,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
             const bool lyrBusy = state.isLyricsBusy.load();
             PushAccentButtonColors();
-            if (CenteredButton(lyrBusy ? T(en, "Идёт поиск...##lyr_go", "Searching...##lyr_go") : T(en, "Найти песню по тексту##lyr_go", "Find Song by Lyrics##lyr_go"), ImVec2(230.0f, 36.0f)) && !lyrBusy) {
+            const float lyrGoW = std::min(230.0f, std::max(130.0f, ImGui::GetContentRegionAvail().x));
+            if (CenteredButton(lyrBusy ? T(en, "Идёт поиск...##lyr_go", "Searching...##lyr_go") : T(en, "Найти песню по тексту##lyr_go", "Find Song by Lyrics##lyr_go"), ImVec2(lyrGoW, 36.0f)) && !lyrBusy) {
                 TriggerLyricsSearch(state);
             }
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
+            WrapSameLine(110.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Очистить##lyr_clr", "Clear##lyr_clr"), ImVec2(110.0f, 36.0f))) {
                 state.lyricsBuf[0] = '\0';
@@ -3628,10 +5088,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 state.lyricsCandidates.clear();
             }
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
+            WrapSameLine(260.0f);
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("%s", T(en,
                 "Подсказка: вставьте 1-2 строчки из куплета или припева на русском или английском",
                 "Tip: paste 1-2 lines from the verse or chorus in any language"));
+            ImGui::PopTextWrapPos();
+            s_lyricsCardH = std::max(150.0f, ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y - ImGui::GetStyle().ItemSpacing.y);
             ImGui::EndChild();
 
             std::vector<muzeon::LyricsCandidate> candsCopy;
@@ -3641,12 +5104,60 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             const float lyricsPaneH = std::max(140.0f, ImGui::GetContentRegionAvail().y - playerReserve);
             ImGui::BeginChild("LyricsResults", ImVec2(0, lyricsPaneH), true);
+            const float lyrAvailW = ImGui::GetContentRegionAvail().x;
             if (candsCopy.empty()) {
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 20.0f);
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", T(en,
                     "Здесь появятся найденные композиции. Нажмите «Найти полный трек», чтобы сразу загрузить аудиофайлы.",
                     "Matched songs will appear here. Click \"Find Full Track\" to search and download audio."));
-            } else if (ImGui::BeginTable("LyricsTable", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                ImGui::PopTextWrapPos();
+            } else if (lyrAvailW < 660.0f) {
+                for (size_t i = 0; i < candsCopy.size(); ++i) {
+                    const auto& c = candsCopy[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted((c.artist + " — " + c.title).c_str());
+                    if (!c.album.empty()) {
+                        ImGui::TextDisabled("%s · %s · %s", c.album.c_str(), FormatDurationCol(c.durationSec).c_str(), c.note.c_str());
+                    } else {
+                        ImGui::TextDisabled("%s · %s", FormatDurationCol(c.durationSec).c_str(), c.note.c_str());
+                    }
+                    ImGui::PopTextWrapPos();
+
+                    const float fullW = std::min(174.0f, std::max(120.0f, ImGui::GetContentRegionAvail().x));
+                    PushAccentButtonColors();
+                    if (CenteredButton(T(en, "Найти полный трек##lfull_c", "Find Full Track##lfull_c"), ImVec2(fullW, 34.0f))) {
+                        snprintf(state.searchBuf, sizeof(state.searchBuf), "%s", c.searchQuery.c_str());
+                        state.searchMode = muzeon::SearchMode::FullTrack;
+                        state.entityMode = muzeon::EntityMode::Tracks;
+                        if (state.formatIdx == 0) state.formatIdx = 1;
+                        state.activeTab = 0;
+                        TriggerSearch(state);
+                    }
+                    ImGui::PopStyleColor(4);
+                    WrapSameLine(102.0f);
+                    PushSecondaryButtonColors(state.isDarkTheme);
+                    if (CenteredButton(T(en, "Превью##lprev_c", "Preview##lprev_c"), ImVec2(102.0f, 34.0f))) {
+                        snprintf(state.searchBuf, sizeof(state.searchBuf), "%s", c.searchQuery.c_str());
+                        state.searchMode = muzeon::SearchMode::Preview;
+                        state.entityMode = muzeon::EntityMode::Tracks;
+                        state.formatIdx = 0;
+                        state.activeTab = 0;
+                        TriggerSearch(state);
+                    }
+                    ImGui::PopStyleColor(4);
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::PopID();
+                }
+            } else if (ImGui::BeginTable(
+                           "LyricsTable",
+                           5,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                           ImVec2(0.0f, 0.0f),
+                           (lyrAvailW < 840.0f) ? 840.0f : 0.0f)) {
                 ImGui::TableSetupColumn(T(en, "Исполнитель и название", "Artist & Title"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Альбом", "Album"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Время", "Duration"), ImGuiTableColumnFlags_WidthFixed, 72.0f);
@@ -3702,17 +5213,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::EndChild();
         } else if (state.activeTab == 4) {
-            // Normalizer Tab
-            ImGui::BeginChild("SanitizeTopCard", ImVec2(0, 142.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            // Normalizer Tab (responsive top card)
+            static float s_sanCardH = 142.0f;
+            ImGui::BeginChild("SanitizeTopCard", ImVec2(0, s_sanCardH), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextUnformatted(T(en,
                 "Укажите папку с аудиофайлами — нормалайзер удалит рекламные ссылки из имён и тегов и сохранит копии в подпапку «Очищенные»:",
                 "Choose an audio folder — Normalizer removes ad links from filenames and tags and saves clean copies to the «Cleaned» subfolder:"));
+            ImGui::PopTextWrapPos();
 
-            ImGui::SetNextItemWidth(430.0f);
+            const float sanInputW = std::clamp(ImGui::GetContentRegionAvail().x - 16.0f, 160.0f, 430.0f);
+            ImGui::SetNextItemWidth(sanInputW);
             if (ImGui::InputText("##sanFolder", state.sanFolderBuf, sizeof(state.sanFolderBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
                 ScanSanitizerFolder(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(154.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Выбрать папку...##san_pick", "Browse...##san_pick"), ImVec2(154.0f, 38.0f))) {
                 const std::wstring picked = PickFolderDialog(hwnd, en ? L"Select music folder" : L"Выберите папку с музыкой");
@@ -3721,18 +5236,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                     ScanSanitizerFolder(state);
                 }
             }
-            ImGui::SameLine();
+            WrapSameLine(122.0f);
             if (CenteredButton(T(en, "Сканировать##san_scan", "Scan##san_scan"), ImVec2(122.0f, 38.0f))) {
                 ScanSanitizerFolder(state);
             }
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
+            const float sanRunW = std::min(288.0f, std::max(140.0f, ImGui::GetContentRegionAvail().x));
+            WrapSameLine(sanRunW);
             PushAccentButtonColors();
-            if (CenteredButton(T(en, "Очистить и сохранить в «Очищенные»##san_run", "Clean & Save to «Cleaned»##san_run"), ImVec2(288.0f, 38.0f))) {
+            if (CenteredButton(T(en, "Очистить и сохранить в «Очищенные»##san_run", "Clean & Save to «Cleaned»##san_run"), ImVec2(sanRunW, 38.0f))) {
                 ExecuteFolderSanitizeCopy(state);
             }
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
+            WrapSameLine(182.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Открыть «Очищенные»##san_open", "Open «Cleaned»##san_open"), ImVec2(182.0f, 38.0f))) {
                 const std::wstring baseDir = muzeon::HttpClient::utf8ToWide(state.sanFolderBuf);
@@ -3742,8 +5258,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::PopStyleColor(4);
             if (!state.sanOutputDirUtf8.empty()) {
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled(T(en, "Целевая подпапка: %s", "Output subfolder: %s"), state.sanOutputDirUtf8.c_str());
+                ImGui::PopTextWrapPos();
             }
+            s_sanCardH = std::max(120.0f, ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y - ImGui::GetStyle().ItemSpacing.y);
             ImGui::EndChild();
 
             std::vector<FolderSanitizeEntry> sanCopy;
@@ -3759,12 +5278,42 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             const float botPaneH = std::max(120.0f, availH - topPaneH - 8.0f);
 
             ImGui::BeginChild("SanitizePane", ImVec2(0, topPaneH), true);
+            const float sanAvailW = ImGui::GetContentRegionAvail().x;
             if (sanCopy.empty()) {
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 16.0f);
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", T(en,
                     "В выбранной папке пока не найдено аудиофайлов (.mp3, .flac, .wav, .ogg, .m4a, .wma). Выберите папку сверху и нажмите «Сканировать».",
                     "No audio files found in the selected folder (.mp3, .flac, .wav, .ogg, .m4a, .wma). Choose a folder above and click Scan."));
-            } else if (ImGui::BeginTable("SanitizeFolderTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                ImGui::PopTextWrapPos();
+            } else if (sanAvailW < 660.0f) {
+                const ImVec4 okCol = state.isDarkTheme
+                    ? ImVec4(0.071f, 0.780f, 0.000f, 1.0f)
+                    : ImVec4(0.039f, 0.560f, 0.000f, 1.0f);
+                for (size_t i = 0; i < sanCopy.size(); ++i) {
+                    const auto& item = sanCopy[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted(item.originalName.c_str());
+                    ImGui::TextColored(okCol, "-> %s", item.cleanedName.c_str());
+                    if (item.copied) {
+                        ImGui::TextColored(okCol, "%s · %s", T(en, "Сохранено", "Saved"), item.removedSummary.c_str());
+                    } else {
+                        ImGui::TextDisabled("%s · %s",
+                            item.willChange ? T(en, "Будет очищено", "Will Clean") : T(en, "Готово к копии", "Ready to Copy"),
+                            item.removedSummary.c_str());
+                    }
+                    ImGui::PopTextWrapPos();
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::PopID();
+                }
+            } else if (ImGui::BeginTable(
+                           "SanitizeFolderTable",
+                           4,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                           ImVec2(0.0f, 0.0f),
+                           (sanAvailW < 780.0f) ? 780.0f : 0.0f)) {
                 ImGui::TableSetupColumn(T(en, "Исходное имя файла", "Original Filename"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Очищенное имя (по файлу)", "Cleaned Filename"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Удалённая реклама / метки", "Removed Ads / Tags"), ImGuiTableColumnFlags_WidthFixed, 240.0f);
@@ -3809,8 +5358,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 if (item.hasStrangeName) ++strangeCount;
             }
 
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextUnformatted(T(en, "Лечение метаданных (реклама в тегах удаляется всегда)", "Metadata Healing (tag ads are always stripped)"));
-            ImGui::SameLine();
+            ImGui::PopTextWrapPos();
+            WrapSameLine(180.0f);
             ImGui::TextDisabled(T(en, "· Теги: %d · Реклама: %d · Странные: %d", "· Tags: %d · Ads: %d · Strange: %d"), withTagsCount, adTagsCount, strangeCount);
 
             int batchMode = -1;
@@ -3819,28 +5370,89 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 const float btnW2 = 114.0f;
                 const float btnW3 = 136.0f;
                 const float totalBtnsW = btnW1 + btnW2 + btnW3 + 16.0f;
-                const float availW = ImGui::GetContentRegionAvail().x;
-                if (availW > totalBtnsW + 8.0f) {
-                    ImGui::SameLine(ImGui::GetCursorPosX() + availW - totalBtnsW);
+                const float prevRightLocal = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+                const float winRightLocal = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+                if (prevRightLocal + 16.0f + totalBtnsW <= winRightLocal) {
+                    ImGui::SameLine(winRightLocal - totalBtnsW);
                 }
                 PushSecondaryButtonColors(state.isDarkTheme);
                 if (CenteredButton(T(en, "Теги для странных##sb0", "Tags for Strange##sb0"), ImVec2(btnW1, 28.0f))) batchMode = 0;
-                ImGui::SameLine();
+                WrapSameLine(btnW2);
                 if (CenteredButton(T(en, "Все по тегам##sb1", "All from Tags##sb1"), ImVec2(btnW2, 28.0f))) batchMode = 1;
-                ImGui::SameLine();
+                WrapSameLine(btnW3);
                 if (CenteredButton(T(en, "По имени файла##sb2", "By Filename##sb2"), ImVec2(btnW3, 28.0f))) batchMode = 2;
                 ImGui::PopStyleColor(4);
             }
 
             int toggleRowIdx = -1;
             bool toggleUseTags = false;
+            const float metaAvailW = ImGui::GetContentRegionAvail().x;
 
             if (sanCopy.empty()) {
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10.0f);
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", T(en,
                     "Здесь отобразятся теги аудиофайлов (Исполнитель / Название / Альбом) и возможность переименовать файлы со странными именами по метаданным.",
                     "Audio tags (Artist / Title / Album) and options to rename poorly named files using metadata will appear here."));
-            } else if (ImGui::BeginTable("MetadataHealTable", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                ImGui::PopTextWrapPos();
+            } else if (metaAvailW < 660.0f) {
+                const ImVec4 okCol = state.isDarkTheme
+                    ? ImVec4(0.071f, 0.780f, 0.000f, 1.0f)
+                    : ImVec4(0.039f, 0.560f, 0.000f, 1.0f);
+                const ImVec4 warnCol = state.isDarkTheme
+                    ? ImVec4(0.95f, 0.65f, 0.20f, 1.0f)
+                    : ImVec4(0.72f, 0.43f, 0.02f, 1.0f);
+                for (size_t i = 0; i < sanCopy.size(); ++i) {
+                    const auto& item = sanCopy[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::PushTextWrapPos(0.0f);
+                    if (item.hasStrangeName) ImGui::TextColored(warnCol, "%s", item.originalName.c_str());
+                    else ImGui::TextUnformatted(item.originalName.c_str());
+
+                    if (item.tagInfo.hasUsableMetadata) {
+                        std::string metaDisp = item.tagInfo.cleanArtist.empty()
+                            ? item.tagInfo.cleanTitle
+                            : (item.tagInfo.cleanArtist + " — " + item.tagInfo.cleanTitle);
+                        if (item.tagInfo.tagsHadAds) metaDisp += T(en, "  [реклама удалена]", "  [ads removed]");
+                        ImGui::TextDisabled("%s", metaDisp.c_str());
+                    } else if (item.tagInfo.tagsHadAds) {
+                        ImGui::TextColored(okCol, "%s", T(en, "Реклама в тегах будет удалена", "Tag ads will be stripped"));
+                    } else {
+                        ImGui::TextDisabled("%s", T(en, "Метаданные не найдены", "No metadata found"));
+                    }
+
+                    const std::string& targetDisp = item.finalTargetName.empty() ? item.cleanedName : item.finalTargetName;
+                    ImGui::TextColored(okCol, "-> %s", targetDisp.c_str());
+                    ImGui::PopTextWrapPos();
+
+                    if (item.tagInfo.hasUsableMetadata) {
+                        if (!item.useMetadataName) PushAccentButtonColors();
+                        else PushSecondaryButtonColors(state.isDarkTheme);
+                        if (CenteredButton(T(en, "Имя файла##mfn_c", "Filename##mfn_c"), ImVec2(102.0f, 28.0f))) {
+                            toggleRowIdx = static_cast<int>(i);
+                            toggleUseTags = false;
+                        }
+                        ImGui::PopStyleColor(4);
+
+                        WrapSameLine(102.0f);
+                        if (item.useMetadataName) PushAccentButtonColors();
+                        else PushSecondaryButtonColors(state.isDarkTheme);
+                        if (CenteredButton(T(en, "Из тегов##mtg_c", "From Tags##mtg_c"), ImVec2(102.0f, 28.0f))) {
+                            toggleRowIdx = static_cast<int>(i);
+                            toggleUseTags = true;
+                        }
+                        ImGui::PopStyleColor(4);
+                    }
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::PopID();
+                }
+            } else if (ImGui::BeginTable(
+                           "MetadataHealTable",
+                           4,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                           ImVec2(0.0f, 0.0f),
+                           (metaAvailW < 820.0f) ? 820.0f : 0.0f)) {
                 ImGui::TableSetupColumn(T(en, "Файл", "File"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Метаданные (очищенные от рекламы)", "Cleaned Metadata"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Итоговое имя при сохранении", "Target Output Filename"), ImGuiTableColumnFlags_WidthStretch);
@@ -3944,9 +5556,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 }
             }
         } else if (state.activeTab == 5) {
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("%s", T(en,
                 "Утилита: вставьте ссылку на трек/плейлист SoundCloud, zaycev.net, muzritm.top, archive.org/details/... или музыкальную страницу, чтобы извлечь аудио.",
                 "Paste a SoundCloud, zaycev.net, muzritm.top, archive.org/details/... link, or any music page URL to extract audio."));
+            ImGui::PopTextWrapPos();
             auto runBrowserOpen = [&]() {
                 auto ctrl = state.searchCtrl;
                 const std::string targetUrl = state.browserUrlBuf;
@@ -3974,15 +5588,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 }).detach();
             };
 
-            ImGui::SetNextItemWidth(560.0f);
+            const float urlBoxW = std::clamp(ImGui::GetContentRegionAvail().x - 16.0f, 180.0f, 560.0f);
+            ImGui::SetNextItemWidth(urlBoxW);
             if (ImGui::InputText("##url", state.browserUrlBuf, sizeof(state.browserUrlBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
                 runBrowserOpen();
             }
-            ImGui::SameLine();
+            WrapSameLine(230.0f);
             PushAccentButtonColors();
             if (CenteredButton(T(en, "Извлечь аудио со страницы##url_go", "Extract Audio from URL##url_go"), ImVec2(230.0f, 38.0f))) runBrowserOpen();
             ImGui::PopStyleColor(4);
-            ImGui::SameLine();
+            WrapSameLine(118.0f);
             DrawSortToggleButton(state);
 
             std::vector<muzeon::TrackMetadata> browserCopy;
@@ -3997,16 +5612,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             RECT clientRect{};
             GetClientRect(hwnd, &clientRect);
             if (state.browser.hasNativeWebView()) {
-                const int webTop = state.showTableFilter ? 188 : 142;
-                RECT webRect{
-                    16,
-                    webTop,
-                    clientRect.right - 360,
-                    clientRect.bottom - (state.hasCurrentTrack ? 114 : 20)
-                };
-                state.browser.setBounds(webRect);
-                ImGui::SetCursorPos(ImVec2(static_cast<float>(clientRect.right - 348), static_cast<float>(webTop)));
-                ImGui::BeginChild("BrowserSniffer", ImVec2(332.0f, browserPaneH), true);
+                const int webTop = static_cast<int>(std::max(120.0f, ImGui::GetCursorPosY()));
+                const int clientW = static_cast<int>(clientRect.right);
+                const int totalBottom = std::max(webTop + 160, static_cast<int>(clientRect.bottom) - (state.hasCurrentTrack ? 114 : 20));
+                if (clientW >= 540) {
+                    const int snifferW = std::clamp(static_cast<int>(clientW * 0.34f), 220, 332);
+                    const int webRight = std::max(140, clientW - snifferW - 28);
+                    RECT webRect{ 16, webTop, webRight, totalBottom };
+                    state.browser.setBounds(webRect);
+                    ImGui::SetCursorPos(ImVec2(static_cast<float>(std::max(16, clientW - snifferW - 16)), static_cast<float>(webTop)));
+                    ImGui::BeginChild("BrowserSniffer", ImVec2(static_cast<float>(snifferW), browserPaneH), true);
+                } else {
+                    const int splitMid = webTop + std::max(100, (totalBottom - webTop) / 2);
+                    RECT webRect{ 16, webTop, std::max(100, clientW - 16), splitMid - 8 };
+                    state.browser.setBounds(webRect);
+                    ImGui::SetCursorPos(ImVec2(16.0f, static_cast<float>(splitMid)));
+                    const float stackedH = std::max(120.0f, static_cast<float>(totalBottom - splitMid));
+                    ImGui::BeginChild("BrowserSniffer", ImVec2(0, stackedH), true);
+                }
 
                 for (size_t rowPos = 0; rowPos < visibleBrowserIdx.size(); ++rowPos) {
                     const size_t i = visibleBrowserIdx[rowPos];
@@ -4034,11 +5657,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                             : (state.isDarkTheme ? IM_COL32(158, 172, 178, 255) : IM_COL32(95, 108, 118, 255));
                         DrawHeartIcon(ImGui::GetWindowDrawList(), ImVec2(hPos.x + 18.0f, hPos.y + 15.0f), 7.6f, isFav, heartCol);
                     }
-                    ImGui::SameLine();
+                    WrapSameLine(92.0f);
                     PushSecondaryButtonColors(state.isDarkTheme);
                     if (CenteredButton(T(en, "Слушать##wplay", "Play##wplay"), ImVec2(92.0f, 32.0f))) PlayTrack(state, t);
                     ImGui::PopStyleColor(4);
-                    ImGui::SameLine();
+                    WrapSameLine(98.0f);
                     PushAccentButtonColors();
                     if (CenteredButton(T(en, "Скачать##wdl", "Download##wdl"), ImVec2(98.0f, 32.0f))) DownloadTrackToDir(state, t, state.downloadDir, false);
                     ImGui::PopStyleColor(4);
@@ -4048,12 +5671,66 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 ImGui::EndChild();
             } else {
                 ImGui::BeginChild("BrowserSniffer", ImVec2(0, browserPaneH), true);
+                const float brAvailW = ImGui::GetContentRegionAvail().x;
                 if (browserCopy.empty()) {
                     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 20.0f);
+                    ImGui::PushTextWrapPos(0.0f);
                     ImGui::TextDisabled("%s", T(en,
                         "Вставьте ссылку на страницу с музыкой и нажмите «Извлечь аудио со страницы».",
                         "Paste a link to a music page and click \"Extract Audio from URL\"."));
-                } else if (ImGui::BeginTable("BrowserTracksTable", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                    ImGui::PopTextWrapPos();
+                } else if (brAvailW < 660.0f) {
+                    for (size_t rowPos = 0; rowPos < visibleBrowserIdx.size(); ++rowPos) {
+                        const size_t i = visibleBrowserIdx[rowPos];
+                        const auto& t = browserCopy[i];
+                        const bool isThisTrack = state.hasCurrentTrack &&
+                                                 (activePlayingId == t.id) &&
+                                                 (activeStreamUrl == t.streamUrl);
+                        const bool isCurrentPlaying = isThisTrack && playerPlaying;
+                        const bool isFav = IsTrackFavorite(favoritesSnapshot, t);
+                        const std::string displayTitle = (!t.artist.empty() && !t.title.empty())
+                            ? (t.artist + " — " + t.title)
+                            : t.cleanFilename;
+                        ImGui::PushID(static_cast<int>(i));
+                        ImGui::PushTextWrapPos(0.0f);
+                        ImGui::TextUnformatted(displayTitle.c_str());
+                        ImGui::TextDisabled("%s · %s · %s", t.cleanFilename.c_str(), t.format.c_str(), FormatDurationCol(t.durationSec).c_str());
+                        ImGui::PopTextWrapPos();
+                        {
+                            const ImVec2 hPos = ImGui::GetCursorScreenPos();
+                            PushSecondaryButtonColors(state.isDarkTheme);
+                            if (CenteredButton("##webfav_c", ImVec2(38.0f, 34.0f))) ToggleFavorite(state, t);
+                            ImGui::PopStyleColor(4);
+                            const ImU32 heartCol = isFav
+                                ? IM_COL32(18, 212, 0, 255)
+                                : (state.isDarkTheme ? IM_COL32(158, 172, 178, 255) : IM_COL32(95, 108, 118, 255));
+                            DrawHeartIcon(ImGui::GetWindowDrawList(), ImVec2(hPos.x + 19.0f, hPos.y + 16.0f), 8.2f, isFav, heartCol);
+                        }
+                        WrapSameLine(98.0f);
+                        if (isCurrentPlaying) PushAccentButtonColors();
+                        else PushSecondaryButtonColors(state.isDarkTheme);
+                        if (CenteredButton(isCurrentPlaying ? T(en, "Пауза##btplay_c", "Pause##btplay_c") : T(en, "Слушать##btplay_c", "Play##btplay_c"), ImVec2(98.0f, 34.0f))) {
+                            if (isThisTrack) state.player.togglePlayPause();
+                            else PlayTrack(state, t);
+                        }
+                        ImGui::PopStyleColor(4);
+                        WrapSameLine(104.0f);
+                        PushAccentButtonColors();
+                        if (CenteredButton(T(en, "Скачать##btdl_c", "Download##btdl_c"), ImVec2(104.0f, 34.0f))) {
+                            DownloadTrackToDir(state, t, state.downloadDir, false);
+                        }
+                        ImGui::PopStyleColor(4);
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+                        ImGui::PopID();
+                    }
+                } else if (ImGui::BeginTable(
+                               "BrowserTracksTable",
+                               5,
+                               ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                               ImVec2(0.0f, 0.0f),
+                               (brAvailW < 780.0f) ? 780.0f : 0.0f)) {
                     ImGui::TableSetupColumn(T(en, "Трек и метаданные", "Track & Metadata"), ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableSetupColumn(T(en, "Имя файла", "Filename"), ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableSetupColumn(T(en, "Формат", "Format"), ImGuiTableColumnFlags_WidthFixed, 76.0f);
@@ -4123,19 +5800,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 ImGui::EndChild();
             }
         } else if (state.activeTab == 6) {
-            // Audio Converter Tab
+            // Audio Converter Tab (responsive auto-height top card)
             const bool convBusy = state.isConverting.load();
+            static float s_convCardH = 210.0f;
 
-            ImGui::BeginChild("ConvertTopCard", ImVec2(0, 210.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::BeginChild("ConvertTopCard", ImVec2(0, s_convCardH), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextUnformatted(T(en,
                 "Конвертер аудиофайлов: выберите папку и формат — готовые треки будут сохранены в отдельную подпапку внутри выбранной папки.",
                 "Audio Converter: select a source folder and target format — converted tracks will be saved in a subfolder inside it."));
+            ImGui::PopTextWrapPos();
 
-            ImGui::SetNextItemWidth(470.0f);
+            const float convInputW = std::clamp(ImGui::GetContentRegionAvail().x - 16.0f, 160.0f, 470.0f);
+            ImGui::SetNextItemWidth(convInputW);
             if (ImGui::InputText("##convFolder", state.convFolderBuf, sizeof(state.convFolderBuf), ImGuiInputTextFlags_EnterReturnsTrue)) {
                 ScanConverterFolder(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(154.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Выбрать папку...##conv_pick", "Browse...##conv_pick"), ImVec2(154.0f, 38.0f)) && !convBusy) {
                 const std::wstring picked = PickFolderDialog(hwnd, en ? L"Select folder with music to convert" : L"Выберите папку с музыкой для конвертации");
@@ -4144,11 +5825,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                     ScanConverterFolder(state);
                 }
             }
-            ImGui::SameLine();
+            WrapSameLine(122.0f);
             if (CenteredButton(T(en, "Сканировать##conv_scan", "Scan##conv_scan"), ImVec2(122.0f, 38.0f)) && !convBusy) {
                 ScanConverterFolder(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(182.0f);
             if (CenteredButton(T(en, "Открыть папку вывода##conv_open", "Open Output Folder##conv_open"), ImVec2(182.0f, 38.0f))) {
                 std::string outUtf8;
                 {
@@ -4163,17 +5844,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(T(en, "Формат:", "Format:"));
-            ImGui::SameLine();
+            WrapSameLine(132.0f);
             ImGui::SetNextItemWidth(132.0f);
             const char* convFormats[] = { "MP3", "M4A (AAC)", "WAV (PCM)", "WMA" };
             ImGui::BeginDisabled(convBusy);
             if (StyledCombo("##convFmt", &state.convFormatIdx, convFormats, 4, state.isDarkTheme)) {
                 UpdateConverterTargetNames(state);
             }
-            ImGui::SameLine();
+            WrapSameLine(72.0f);
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(T(en, "Битрейт:", "Bitrate:"));
-            ImGui::SameLine();
+            WrapSameLine(136.0f);
             if (state.convFormatIdx == 2) {
                 ImGui::BeginDisabled(true);
                 ImGui::SetNextItemWidth(136.0f);
@@ -4186,9 +5867,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 const char* convBitrates[] = { "128 kbps", "192 kbps", "256 kbps", "320 kbps" };
                 StyledCombo("##convBr", &state.convBitrateIdx, convBitrates, 4, state.isDarkTheme);
             }
-            ImGui::SameLine();
+            WrapSameLine(230.0f);
             ImGui::Checkbox(T(en, "Переносить теги и обложку##conv_tags", "Preserve tags & cover##conv_tags"), &state.convPreserveTags);
-            ImGui::SameLine();
+            WrapSameLine(205.0f);
             ImGui::Checkbox(T(en, "Пропускать уже готовые##conv_skip", "Skip existing##conv_skip"), &state.convSkipExisting);
             ImGui::EndDisabled();
 
@@ -4212,46 +5893,94 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             const std::string convBtnText = convBusy
                 ? (T(en, "Конвертация (", "Converting (") + std::to_string(doneCopy) + "/" + std::to_string(totalCopy) + ")...##conv_go")
                 : (T(en, "Конвертировать выбранные (", "Convert Selected (") + std::to_string(convSelCount) + ")##conv_go");
-            if (CenteredButton(convBtnText.c_str(), ImVec2(268.0f, 36.0f)) && !convBusy) {
+            const float convBtnW = std::min(268.0f, std::max(140.0f, ImGui::GetContentRegionAvail().x));
+            if (CenteredButton(convBtnText.c_str(), ImVec2(convBtnW, 36.0f)) && !convBusy) {
                 StartFolderConvert(state);
             }
             ImGui::PopStyleColor(4);
 
-            ImGui::SameLine();
             PushSecondaryButtonColors(state.isDarkTheme);
             if (convBusy) {
+                WrapSameLine(106.0f);
                 if (CenteredButton(T(en, "Отменить##conv_cancel", "Cancel##conv_cancel"), ImVec2(106.0f, 36.0f))) {
                     state.convCancelRequested.store(true);
                 }
-                ImGui::SameLine();
             } else {
+                WrapSameLine(114.0f);
                 if (CenteredButton(T(en, "Выбрать все##conv_all", "Select All##conv_all"), ImVec2(114.0f, 36.0f))) {
                     std::lock_guard<std::mutex> lock(state.dataMutex);
                     for (auto& cf : state.convFiles) cf.selected = true;
                 }
-                ImGui::SameLine();
+                WrapSameLine(108.0f);
                 if (CenteredButton(T(en, "Снять все##conv_none", "Deselect All##conv_none"), ImVec2(108.0f, 36.0f))) {
                     std::lock_guard<std::mutex> lock(state.dataMutex);
                     for (auto& cf : state.convFiles) cf.selected = false;
                 }
-                ImGui::SameLine();
             }
             ImGui::PopStyleColor(4);
 
             if (!convOutDirCopy.empty()) {
+                WrapSameLine(260.0f);
                 ImGui::AlignTextToFramePadding();
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled(T(en, "Папка результатов: %s", "Output folder: %s"), convOutDirCopy.c_str());
+                ImGui::PopTextWrapPos();
             }
+            s_convCardH = std::max(170.0f, ImGui::GetCursorPosY() + ImGui::GetStyle().WindowPadding.y - ImGui::GetStyle().ItemSpacing.y);
             ImGui::EndChild();
 
             const float convPaneH = std::max(140.0f, ImGui::GetContentRegionAvail().y - playerReserve);
             ImGui::BeginChild("ConvertPane", ImVec2(0, convPaneH), true);
+            const float convAvailW = ImGui::GetContentRegionAvail().x;
             if (convCopy.empty()) {
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 20.0f);
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", T(en,
                     "В выбранной папке не найдено аудиофайлов (.mp3, .m4a, .flac, .wav, .ogg, .wma). Выберите папку сверху и нажмите «Сканировать».",
                     "No audio files found in the selected folder (.mp3, .m4a, .flac, .wav, .ogg, .wma). Choose a folder above and click Scan."));
-            } else if (ImGui::BeginTable("ConvertTable", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY)) {
+                ImGui::PopTextWrapPos();
+            } else if (convAvailW < 660.0f) {
+                const ImVec4 mutedCol = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                const ImVec4 okCol = state.isDarkTheme
+                    ? ImVec4(0.071f, 0.780f, 0.000f, 1.0f)
+                    : ImVec4(0.039f, 0.560f, 0.000f, 1.0f);
+                const ImVec4 runCol = state.isDarkTheme
+                    ? ImVec4(0.95f, 0.65f, 0.20f, 1.0f)
+                    : ImVec4(0.72f, 0.43f, 0.02f, 1.0f);
+                const ImVec4 errCol = state.isDarkTheme
+                    ? ImVec4(0.94f, 0.27f, 0.27f, 1.0f)
+                    : ImVec4(0.78f, 0.16f, 0.16f, 1.0f);
+                for (size_t i = 0; i < convCopy.size(); ++i) {
+                    const auto& item = convCopy[i];
+                    ImGui::PushID(static_cast<int>(i));
+                    bool sel = item.selected;
+                    ImGui::BeginDisabled(convBusy);
+                    if (ImGui::Checkbox("##csel_c", &sel)) {
+                        std::lock_guard<std::mutex> lock(state.dataMutex);
+                        if (i < state.convFiles.size()) state.convFiles[i].selected = sel;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted(item.originalName.c_str());
+                    ImGui::TextDisabled("%s · %s", item.srcFormat.c_str(), FormatFileSize(item.sizeBytes, en).c_str());
+                    ImGui::TextColored(okCol, "-> %s", item.targetName.c_str());
+                    const ImVec4* stCol = &mutedCol;
+                    if (item.statusState == 1) stCol = &runCol;
+                    else if (item.statusState == 2 || item.statusState == 3) stCol = &okCol;
+                    else if (item.statusState < 0) stCol = &errCol;
+                    ImGui::TextColored(*stCol, "%s", item.statusText.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::PopID();
+                }
+            } else if (ImGui::BeginTable(
+                           "ConvertTable",
+                           6,
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
+                           ImVec2(0.0f, 0.0f),
+                           (convAvailW < 860.0f) ? 860.0f : 0.0f)) {
                 ImGui::TableSetupColumn(T(en, "Выбор", "Sel"), ImGuiTableColumnFlags_WidthFixed, 54.0f);
                 ImGui::TableSetupColumn(T(en, "Исходный файл", "Source File"), ImGuiTableColumnFlags_WidthStretch);
                 ImGui::TableSetupColumn(T(en, "Исх. формат", "Src Format"), ImGuiTableColumnFlags_WidthFixed, 102.0f);
@@ -4379,24 +6108,44 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 dl->AddCircleFilled(ImVec2(thumbX, seekY), knobR, accentCol);
             }
 
+            const bool showArt = (pSize.x >= 520.0f);
             const float rowCenterY = pMin.y + 60.0f;
-            const ImVec2 artMin(pMin.x + padX, rowCenterY - 24.0f);
-            const ImVec2 artMax(artMin.x + 48.0f, artMin.y + 48.0f);
-            if (state.currentCoverTex) {
-                dl->AddImageRounded(
-                    reinterpret_cast<ImTextureID>(state.currentCoverTex),
-                    artMin, artMax, ImVec2(0, 0), ImVec2(1, 1),
-                    IM_COL32(255, 255, 255, 255), 8.0f
-                );
-            } else {
-                dl->AddRectFilled(artMin, artMax, dark ? IM_COL32(34, 45, 48, 255) : IM_COL32(232, 240, 235, 255), 8.0f);
-                dl->AddCircle(ImVec2(artMin.x + 24.0f, artMin.y + 24.0f), 11.0f, mutedCol, 20, 2.0f);
-                dl->AddCircleFilled(ImVec2(artMin.x + 24.0f, artMin.y + 24.0f), 3.5f, accentCol);
+            float textStartX = pMin.x + padX;
+            if (showArt) {
+                const ImVec2 artMin(pMin.x + padX, rowCenterY - 24.0f);
+                const ImVec2 artMax(artMin.x + 48.0f, artMin.y + 48.0f);
+                if (state.currentCoverTex) {
+                    dl->AddImageRounded(
+                        reinterpret_cast<ImTextureID>(state.currentCoverTex),
+                        artMin, artMax, ImVec2(0, 0), ImVec2(1, 1),
+                        IM_COL32(255, 255, 255, 255), 8.0f
+                    );
+                } else {
+                    dl->AddRectFilled(artMin, artMax, dark ? IM_COL32(34, 45, 48, 255) : IM_COL32(232, 240, 235, 255), 8.0f);
+                    dl->AddCircle(ImVec2(artMin.x + 24.0f, artMin.y + 24.0f), 11.0f, mutedCol, 20, 2.0f);
+                    dl->AddCircleFilled(ImVec2(artMin.x + 24.0f, artMin.y + 24.0f), 3.5f, accentCol);
+                }
+                textStartX = artMax.x + 12.0f;
             }
 
-            const float centerBlockX = (pMin.x + pMax.x) * 0.5f;
-            const float textStartX = artMax.x + 12.0f;
-            const float textMaxX = std::max(textStartX + 80.0f, centerBlockX - 130.0f);
+            const float volW = (pSize.x < 720.0f) ? std::clamp(pSize.x * 0.11f, 48.0f, 98.0f) : 98.0f;
+            const float rightStep = (pSize.x < 720.0f) ? 30.0f : 36.0f;
+            const float volMaxX = pMax.x - padX;
+            const float volMinX = volMaxX - volW;
+            const float muteBtnX = volMinX - 20.0f;
+            const float playerFavX = muteBtnX - rightStep;
+            const float playerLyricsX = playerFavX - rightStep;
+
+            const float btnGap = (pSize.x < 720.0f) ? 36.0f : 44.0f;
+            const float leftControlReserve = (pSize.x < 600.0f) ? 80.0f : 140.0f;
+            const float centerLo = textStartX + leftControlReserve + btnGap;
+            const float centerHi = std::max(centerLo, playerLyricsX - 28.0f - btnGap * 2.0f);
+            const float centerBlockX = std::clamp(
+                (pMin.x + pMax.x) * 0.5f,
+                centerLo,
+                centerHi
+            );
+            const float textMaxX = std::max(textStartX + 40.0f, centerBlockX - btnGap - 34.0f);
             dl->PushClipRect(ImVec2(textStartX, pMin.y + 28.0f), ImVec2(textMaxX, pMax.y - 6.0f), true);
             const std::string titleLine = state.currentTrack.title + " · " + state.currentTrack.format;
             dl->AddText(ImVec2(textStartX, rowCenterY - 19.0f), titleCol, titleLine.c_str());
@@ -4414,58 +6163,58 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             dl->AddText(ImVec2(textStartX, rowCenterY + 2.0f), subColor, subLine.c_str());
             dl->PopClipRect();
 
-            const float btnGap = 44.0f;
-            const float playBtnX = centerBlockX;
-            const float prevBtnX = playBtnX - btnGap;
-            const float nextBtnX = playBtnX + btnGap;
-            const float loopBtnX = nextBtnX + btnGap;
+            const float cy = std::round(rowCenterY);
+            const float playBtnX = std::round(centerBlockX);
+            const float prevBtnX = std::round(playBtnX - btnGap);
+            const float nextBtnX = std::round(playBtnX + btnGap);
+            const float loopBtnX = std::round(nextBtnX + btnGap);
 
-            ImGui::SetCursorScreenPos(ImVec2(prevBtnX - 17.0f, rowCenterY - 17.0f));
+            ImGui::SetCursorScreenPos(ImVec2(prevBtnX - 17.0f, cy - 17.0f));
             if (ImGui::InvisibleButton("##player_prev", ImVec2(34.0f, 34.0f))) {
                 PlayRelativeTrack(state, -1);
             }
             if (ImGui::IsItemHovered()) {
-                dl->AddCircleFilled(ImVec2(prevBtnX, rowCenterY), 16.0f, hoverCircleCol);
+                dl->AddCircleFilled(ImVec2(prevBtnX, cy), 16.0f, hoverCircleCol, 32);
             }
-            dl->AddRectFilled(ImVec2(prevBtnX - 7.0f, rowCenterY - 6.5f), ImVec2(prevBtnX - 4.5f, rowCenterY + 6.5f), iconCol);
+            dl->AddRectFilled(ImVec2(prevBtnX - 7.0f, cy - 6.0f), ImVec2(prevBtnX - 5.0f, cy + 6.0f), iconCol, 0.5f);
             dl->AddTriangleFilled(
-                ImVec2(prevBtnX - 3.5f, rowCenterY),
-                ImVec2(prevBtnX + 6.5f, rowCenterY - 6.5f),
-                ImVec2(prevBtnX + 6.5f, rowCenterY + 6.5f),
+                ImVec2(prevBtnX - 3.0f, cy),
+                ImVec2(prevBtnX + 7.0f, cy - 6.0f),
+                ImVec2(prevBtnX + 7.0f, cy + 6.0f),
                 iconCol
             );
 
-            ImGui::SetCursorScreenPos(ImVec2(playBtnX - 21.0f, rowCenterY - 21.0f));
+            ImGui::SetCursorScreenPos(ImVec2(playBtnX - 21.0f, cy - 21.0f));
             if (ImGui::InvisibleButton("##player_play_pause", ImVec2(42.0f, 42.0f))) {
                 state.player.togglePlayPause();
             }
-            dl->AddCircleFilled(ImVec2(playBtnX, rowCenterY), 21.0f, ImGui::IsItemHovered() ? accentHoverCol : accentCol, 32);
+            dl->AddCircleFilled(ImVec2(playBtnX, cy), 21.0f, ImGui::IsItemHovered() ? accentHoverCol : accentCol, 36);
             if (state.player.isPlaying()) {
-                dl->AddRectFilled(ImVec2(playBtnX - 5.5f, rowCenterY - 7.0f), ImVec2(playBtnX - 1.5f, rowCenterY + 7.0f), darkOnAccent, 1.0f);
-                dl->AddRectFilled(ImVec2(playBtnX + 1.5f, rowCenterY - 7.0f), ImVec2(playBtnX + 5.5f, rowCenterY + 7.0f), darkOnAccent, 1.0f);
+                dl->AddRectFilled(ImVec2(playBtnX - 5.5f, cy - 7.0f), ImVec2(playBtnX - 1.5f, cy + 7.0f), darkOnAccent, 1.0f);
+                dl->AddRectFilled(ImVec2(playBtnX + 1.5f, cy - 7.0f), ImVec2(playBtnX + 5.5f, cy + 7.0f), darkOnAccent, 1.0f);
             } else {
                 dl->AddTriangleFilled(
-                    ImVec2(playBtnX - 4.5f, rowCenterY - 7.5f),
-                    ImVec2(playBtnX - 4.5f, rowCenterY + 7.5f),
-                    ImVec2(playBtnX + 8.5f, rowCenterY),
+                    ImVec2(playBtnX - 4.0f, cy - 7.5f),
+                    ImVec2(playBtnX + 9.0f, cy),
+                    ImVec2(playBtnX - 4.0f, cy + 7.5f),
                     darkOnAccent
                 );
             }
 
-            ImGui::SetCursorScreenPos(ImVec2(nextBtnX - 17.0f, rowCenterY - 17.0f));
+            ImGui::SetCursorScreenPos(ImVec2(nextBtnX - 17.0f, cy - 17.0f));
             if (ImGui::InvisibleButton("##player_next", ImVec2(34.0f, 34.0f))) {
                 PlayRelativeTrack(state, 1);
             }
             if (ImGui::IsItemHovered()) {
-                dl->AddCircleFilled(ImVec2(nextBtnX, rowCenterY), 16.0f, hoverCircleCol);
+                dl->AddCircleFilled(ImVec2(nextBtnX, cy), 16.0f, hoverCircleCol, 32);
             }
             dl->AddTriangleFilled(
-                ImVec2(nextBtnX - 6.5f, rowCenterY - 6.5f),
-                ImVec2(nextBtnX - 6.5f, rowCenterY + 6.5f),
-                ImVec2(nextBtnX + 3.5f, rowCenterY),
+                ImVec2(nextBtnX - 7.0f, cy - 6.0f),
+                ImVec2(nextBtnX + 3.0f, cy),
+                ImVec2(nextBtnX - 7.0f, cy + 6.0f),
                 iconCol
             );
-            dl->AddRectFilled(ImVec2(nextBtnX + 4.5f, rowCenterY - 6.5f), ImVec2(nextBtnX + 7.0f, rowCenterY + 6.5f), iconCol);
+            dl->AddRectFilled(ImVec2(nextBtnX + 5.0f, cy - 6.0f), ImVec2(nextBtnX + 7.0f, cy + 6.0f), iconCol, 0.5f);
 
             const bool looping = state.player.isLooping();
             ImGui::SetCursorScreenPos(ImVec2(loopBtnX - 17.0f, rowCenterY - 17.0f));
@@ -4483,11 +6232,47 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 dl->AddCircleFilled(ImVec2(loopBtnX, rowCenterY + 11.5f), 2.0f, accentCol);
             }
 
-            const float volW = 98.0f;
-            const float volMaxX = pMax.x - padX;
-            const float volMinX = volMaxX - volW;
-            const float muteBtnX = volMinX - 22.0f;
-            const float playerFavX = muteBtnX - 38.0f;
+            int lyrStatusCopy = 0;
+            std::string lyrSourceCopy;
+            {
+                std::lock_guard<std::mutex> lock(state.dataMutex);
+                lyrStatusCopy = state.lyricsStatus;
+                lyrSourceCopy = state.currentLyrics.sourceLabel;
+            }
+            const bool lyricsAvailable = (lyrStatusCopy == 2);
+            const bool lyricsLoading = (lyrStatusCopy == 1);
+
+            ImGui::BeginDisabled(!lyricsAvailable);
+            ImGui::SetCursorScreenPos(ImVec2(playerLyricsX - 16.0f, rowCenterY - 16.0f));
+            if (ImGui::InvisibleButton("##player_lyrics", ImVec2(32.0f, 32.0f))) {
+                state.showLyricsPanel = !state.showLyricsPanel;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                if (lyricsAvailable) {
+                    dl->AddCircleFilled(ImVec2(playerLyricsX, rowCenterY), 15.0f, hoverCircleCol);
+                    const std::string tip = state.showLyricsPanel
+                        ? T(en, "Скрыть текст и перевод", "Hide lyrics & translation")
+                        : (std::string(T(en, "Текст и перевод (", "Lyrics & translation (")) + lyrSourceCopy + ")");
+                    ImGui::SetTooltip("%s", tip.c_str());
+                } else {
+                    ImGui::SetTooltip("%s", lyricsLoading
+                        ? T(en, "Поиск текста песни...", "Searching for song lyrics...")
+                        : T(en, "Текст песни не найден", "Lyrics not found for this track"));
+                }
+            }
+            const ImU32 disabledLyrCol = dark ? IM_COL32(82, 94, 98, 175) : IM_COL32(168, 178, 173, 190);
+            const ImU32 lyrIconCol = !lyricsAvailable
+                ? disabledLyrCol
+                : (state.showLyricsPanel ? accentCol : iconCol);
+            if (lyricsAvailable && state.showLyricsPanel) {
+                dl->AddCircleFilled(
+                    ImVec2(playerLyricsX, rowCenterY),
+                    15.0f,
+                    dark ? IM_COL32(18, 212, 0, 34) : IM_COL32(18, 212, 0, 28)
+                );
+            }
+            DrawLyricsIcon(dl, ImVec2(playerLyricsX, rowCenterY), lyrIconCol);
+            ImGui::EndDisabled();
 
             const bool curIsFav = IsTrackFavorite(favoritesSnapshot, state.currentTrack);
             ImGui::SetCursorScreenPos(ImVec2(playerFavX - 16.0f, rowCenterY - 16.0f));
@@ -4506,27 +6291,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             ImGui::SetCursorScreenPos(ImVec2(muteBtnX - 14.0f, rowCenterY - 14.0f));
             if (ImGui::InvisibleButton("##player_mute", ImVec2(28.0f, 28.0f))) {
                 state.player.setMuted(!muted);
+                state.savedMuted = !muted;
+                state.dirtyPersistSettings = true;
             }
             if (ImGui::IsItemHovered()) {
                 dl->AddCircleFilled(ImVec2(muteBtnX, rowCenterY), 14.0f, hoverCircleCol);
             }
             const ImU32 spkCol = muted ? IM_COL32(239, 68, 68, 255) : iconCol;
-            dl->AddRectFilled(ImVec2(muteBtnX - 7.0f, rowCenterY - 3.5f), ImVec2(muteBtnX - 3.0f, rowCenterY + 3.5f), spkCol);
-            dl->AddTriangleFilled(
-                ImVec2(muteBtnX - 3.5f, rowCenterY - 3.5f),
-                ImVec2(muteBtnX + 2.5f, rowCenterY - 7.5f),
-                ImVec2(muteBtnX + 2.5f, rowCenterY + 7.5f),
-                spkCol
-            );
-            dl->AddTriangleFilled(
-                ImVec2(muteBtnX - 3.5f, rowCenterY + 3.5f),
-                ImVec2(muteBtnX - 3.5f, rowCenterY - 3.5f),
-                ImVec2(muteBtnX + 2.5f, rowCenterY + 7.5f),
-                spkCol
-            );
+            const float mx = std::round(muteBtnX);
+            const float my = std::round(rowCenterY);
+            dl->AddRectFilled(ImVec2(mx - 7.0f, my - 3.5f), ImVec2(mx - 3.0f, my + 3.5f), spkCol);
+            const ImVec2 conePts[4] = {
+                ImVec2(mx - 3.5f, my - 3.5f),
+                ImVec2(mx + 2.5f, my - 7.5f),
+                ImVec2(mx + 2.5f, my + 7.5f),
+                ImVec2(mx - 3.5f, my + 3.5f)
+            };
+            dl->AddConvexPolyFilled(conePts, 4, spkCol);
             if (muted) {
-                dl->AddLine(ImVec2(muteBtnX + 4.5f, rowCenterY - 4.0f), ImVec2(muteBtnX + 9.5f, rowCenterY + 4.0f), spkCol, 1.8f);
-                dl->AddLine(ImVec2(muteBtnX + 9.5f, rowCenterY - 4.0f), ImVec2(muteBtnX + 4.5f, rowCenterY + 4.0f), spkCol, 1.8f);
+                DrawCrispSegment(dl, ImVec2(mx + 4.5f, my - 4.0f), ImVec2(mx + 9.5f, my + 4.0f), 1.8f, spkCol);
+                DrawCrispSegment(dl, ImVec2(mx + 9.5f, my - 4.0f), ImVec2(mx + 4.5f, my + 4.0f), 1.8f, spkCol);
             }
 
             ImGui::SetCursorScreenPos(ImVec2(volMinX, rowCenterY - 9.0f));
@@ -4536,17 +6320,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             float vol = muted ? 0.0f : state.player.getVolume();
             if (volActive) {
                 const float vFrac = std::clamp((ImGui::GetIO().MousePos.x - volMinX) / volW, 0.0f, 1.0f);
-                if (muted && vFrac > 0.01f) state.player.setMuted(false);
+                if (muted && vFrac > 0.01f) {
+                    state.player.setMuted(false);
+                    state.savedMuted = false;
+                }
                 state.player.setVolume(vFrac);
+                state.savedVolume = vFrac;
+                state.dirtyPersistSettings = true;
                 vol = vFrac;
             }
             const float volThumbX = volMinX + volW * std::clamp(vol, 0.0f, 1.0f);
             dl->AddRectFilled(ImVec2(volMinX, rowCenterY - 2.0f), ImVec2(volMaxX, rowCenterY + 2.0f), railCol, 2.0f);
             dl->AddRectFilled(ImVec2(volMinX, rowCenterY - 2.0f), ImVec2(volThumbX, rowCenterY + 2.0f), accentCol, 2.0f);
-            dl->AddCircleFilled(ImVec2(volThumbX, rowCenterY), (volHovered || volActive) ? 6.0f : 4.5f, accentCol);
+            dl->AddCircleFilled(ImVec2(volThumbX, rowCenterY), (volHovered || volActive) ? 6.0f : 4.5f, accentCol, 20);
 
             ImGui::EndChild();
         }
+
+        DrawLyricsPanel(state, en, vp, hwnd);
 
         // Settings Modal Dialog
         const char* settingsModalLabel = T(en, "Настройки — Muzeon###muzeon_settings_modal", "Settings — Muzeon###muzeon_settings_modal");
@@ -4555,7 +6346,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             state.openSettingsPopup = false;
         }
         ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(548.0f, 0.0f), ImGuiCond_Appearing);
+        const float settingsModalW = std::min(548.0f, std::max(280.0f, vp->Size.x - 24.0f));
+        ImGui::SetNextWindowSize(ImVec2(settingsModalW, 0.0f), ImGuiCond_Always);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
         if (ImGui::BeginPopupModal(
                 settingsModalLabel,
@@ -4565,7 +6357,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             ImGui::TextUnformatted(T(en, "Настройки приложения", "Application Settings"));
             if (headingFont) ImGui::PopFont();
 
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 500.0f);
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("%s", T(en,
                 "Выберите папку сохранения, тему оформления и язык интерфейса. По умолчанию используются параметры Windows.",
                 "Choose the save folder, appearance theme, and interface language. Windows system defaults are used automatically."));
@@ -4575,9 +6367,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             ImGui::Spacing();
 
             ImGui::TextUnformatted(T(en, "Папка для сохранения", "Save folder"));
-            ImGui::SetNextItemWidth(274.0f);
+            const float dirBoxW = std::max(140.0f, ImGui::GetContentRegionAvail().x - 222.0f);
+            ImGui::SetNextItemWidth(dirBoxW);
             ImGui::InputText("##settings_dir", state.settingsDirBuf, sizeof(state.settingsDirBuf));
-            ImGui::SameLine();
+            WrapSameLine(98.0f);
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Обзор...##set_browse", "Browse...##set_browse"), ImVec2(98.0f, 38.0f))) {
                 const std::wstring picked = PickFolderDialog(
@@ -4589,15 +6382,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                     state.settingsErrorText.clear();
                 }
             }
-            ImGui::SameLine();
+            WrapSameLine(108.0f);
             if (CenteredButton(T(en, "По умолч.##set_def", "Default##set_def"), ImVec2(108.0f, 38.0f))) {
                 snprintf(state.settingsDirBuf, sizeof(state.settingsDirBuf), "%s", WideToUtf8(state.defaultDownloadDir).c_str());
                 state.settingsErrorText.clear();
             }
             ImGui::PopStyleColor(4);
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("%s", T(en,
                 "Избранное сохраняется в подпапку «Избранное» внутри этой папки.",
                 "Favorites are stored in the «Favorites» subfolder inside this folder."));
+            ImGui::PopTextWrapPos();
 
             ImGui::Spacing();
             ImGui::Spacing();
@@ -4635,7 +6430,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
             if (!state.settingsErrorText.empty()) {
                 ImGui::Spacing();
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextColored(ImVec4(0.94f, 0.27f, 0.27f, 1.0f), "%s", state.settingsErrorText.c_str());
+                ImGui::PopTextWrapPos();
             }
 
             ImGui::Spacing();
@@ -4650,7 +6447,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             ImGui::PopStyleColor(4);
 
             const float rightBtnsW = 112.0f + 10.0f + 132.0f;
-            ImGui::SameLine(std::max(184.0f, ImGui::GetWindowWidth() - 24.0f - rightBtnsW));
+            if (ImGui::GetWindowWidth() - 24.0f - rightBtnsW >= 184.0f) {
+                ImGui::SameLine(ImGui::GetWindowWidth() - 24.0f - rightBtnsW);
+            }
 
             PushSecondaryButtonColors(state.isDarkTheme);
             if (CenteredButton(T(en, "Отмена##set_cancel", "Cancel##set_cancel"), ImVec2(112.0f, 38.0f))) {
@@ -4659,7 +6458,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             }
             ImGui::PopStyleColor(4);
 
-            ImGui::SameLine();
+            WrapSameLine(132.0f);
             PushAccentButtonColors();
             if (CenteredButton(T(en, "Сохранить##set_save", "Save##set_save"), ImVec2(132.0f, 38.0f))) {
                 const std::wstring prevDownloadDir = state.downloadDir;
@@ -4724,10 +6523,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clearColor);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         g_pSwapChain->Present(1, 0);
+
+        if ((frameCounter % 30 == 0) && CaptureWindowPlacement(hwnd, state)) {
+            state.dirtyPersistSettings = true;
+        }
+        if (state.dirtyPersistSettings && (ImGui::GetTime() - state.lastSettingsSaveTime >= 0.8)) {
+            state.dirtyPersistSettings = false;
+            state.lastSettingsSaveTime = ImGui::GetTime();
+            SaveSettings(state);
+        }
     }
+
+    CaptureWindowPlacement(hwnd, state);
+    state.savedVolume = state.player.getVolume();
+    state.savedMuted = state.player.isMuted();
+    SaveSettings(state);
 
     state.convCancelRequested.store(true);
     ++state.waveGenSeq;
+    ++state.lyricsSeq;
     state.searchCtrl->shuttingDown.store(true);
     ++state.searchCtrl->activeSeq;
     {
@@ -4743,6 +6557,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         state.appLogoTex->Release();
         state.appLogoTex = nullptr;
     }
+
+    UnregisterHotKey(hwnd, kHotkeyMediaPlayPause);
+    UnregisterHotKey(hwnd, kHotkeyMediaNext);
+    UnregisterHotKey(hwnd, kHotkeyMediaPrev);
+    UnregisterHotKey(hwnd, kHotkeyMediaStop);
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
